@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+node_modules/
+frontend/node_modules/
+data/
+pdfs/
+doi_status.db
+doi_status.db-*
+.codex
+March 2026 Public Data File from Crossref/
