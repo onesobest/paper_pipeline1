@@ -1,9 +1,9 @@
 import threading
-import uuid
 from pathlib import Path
 
 from .downloader import (
     LIBRARY_WORKERS,
+    OPENALEX_WORKERS,
     USE_LIBRARY_FALLBACK,
     USE_OPENALEX_FALLBACK,
     DownloadResult,
@@ -13,6 +13,9 @@ from .downloader import (
     download_one_scihub,
     validate_pdf,
 )
+from .failure_csv import write_failure_csv
+from .failure_report import generate_failure_report
+from .library_profile import categorized_pdf_dir
 from .storage import PaperStore
 
 PROGRESS_REFRESH_EVERY = 50
@@ -24,9 +27,17 @@ FALLBACK_PHASES = {PHASE_OPENALEX, PHASE_LIBRARY}
 
 
 class JobRunner:
-    def __init__(self, store: PaperStore, pdf_root: Path):
+    def __init__(
+        self,
+        store: PaperStore,
+        pdf_root: Path,
+        failure_report_dir: Path | None = None,
+        failure_csv_dir: Path | None = None,
+    ):
         self.store = store
         self.pdf_root = Path(pdf_root)
+        self.failure_report_dir = Path(failure_report_dir) if failure_report_dir else None
+        self.failure_csv_dir = Path(failure_csv_dir) if failure_csv_dir else None
         self._threads = {}
         self._lock = threading.Lock()
 
@@ -51,7 +62,7 @@ class JobRunner:
     def _run_job(self, job_id: str, mode: str = "auto") -> None:
         try:
             self.store.requeue_stale_downloading(job_id, stale_seconds=0)
-            output_dir = self.pdf_root / job_id
+            output_dir = self._output_dir_for_job(job_id)
 
             if mode in {"auto", PHASE_SCIHUB}:
                 self._run_scihub_phase(job_id, output_dir)
@@ -66,13 +77,36 @@ class JobRunner:
                 self._run_library_phase(job_id, output_dir)
 
             self.store.finish_job_if_complete(job_id)
+            self._write_failure_outputs(job_id)
         except Exception as exc:
             self.store.requeue_stale_downloading(job_id, stale_seconds=0)
             self.store.refresh_counts(job_id)
             self.store.set_job_status(job_id, "error", str(exc))
+            self._write_failure_outputs(job_id)
         finally:
             with self._lock:
                 self._threads.pop(job_id, None)
+
+    def _output_dir_for_job(self, job_id: str) -> Path:
+        job = self.store.get_job(job_id) or {}
+        return categorized_pdf_dir(
+            self.pdf_root,
+            job.get("knowledge_base", ""),
+            job.get("language", ""),
+            job_id,
+        )
+
+    def _write_failure_outputs(self, job_id: str) -> None:
+        if not self.failure_report_dir and not self.failure_csv_dir:
+            return
+        try:
+            report_data = self.store.failure_report_data(job_id)
+            if report_data and self.failure_report_dir:
+                generate_failure_report(report_data, self.failure_report_dir)
+            if report_data and self.failure_csv_dir:
+                write_failure_csv(report_data, self.failure_csv_dir)
+        except Exception as exc:
+            print(f"Failed to generate failure outputs for {job_id}: {exc}", flush=True)
 
     def _run_scihub_phase(self, job_id: str, output_dir: Path) -> None:
         scihub_items = self.store.queued_items(job_id)
@@ -111,6 +145,7 @@ class JobRunner:
             PHASE_OPENALEX,
             "OpenAlex/OA",
             oa_run,
+            max_workers=OPENALEX_WORKERS,
         )
         self.store.finish_phase(job_id, PHASE_OPENALEX)
         self.store.refresh_counts(job_id)
@@ -239,11 +274,6 @@ class JobRunner:
                     "success",
                     pdf_path,
                 )
-
-
-def new_job_id() -> str:
-    return uuid.uuid4().hex[:12]
-
 
 def _append_channel_error(existing: str, channel: str, error: str) -> str:
     error = error or "未知错误"

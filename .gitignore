@@ -2,9 +2,12 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
+.idea/
+.env
 node_modules/
 frontend/node_modules/
 data/
+logs/
 pdfs/
 doi_status.db
 doi_status.db-*

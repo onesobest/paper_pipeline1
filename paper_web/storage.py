@@ -1,8 +1,11 @@
 import sqlite3
 import threading
 import time
+import hashlib
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional
+
+from .library_profile import DEFAULT_KNOWLEDGE_BASE, DEFAULT_LANGUAGE, DEFAULT_SOURCE
 
 
 TERMINAL_STATUSES = {"success", "failed", "broken", "timeout", "skipped"}
@@ -59,7 +62,31 @@ class PaperStore:
                 )
                 """
             )
+            self._ensure_column(conn, "jobs", "knowledge_base", "TEXT")
+            self._ensure_column(conn, "jobs", "source", "TEXT")
+            self._ensure_column(conn, "jobs", "language", "TEXT")
+            self._ensure_column(conn, "jobs", "upload_hash", "TEXT")
+            self._ensure_column(conn, "jobs", "upload_count", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column(conn, "jobs", "duplicate_upload", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "paper_items", "sequence", "INTEGER")
+            self._ensure_column(conn, "paper_items", "error_category", "TEXT")
+            conn.execute(
+                "UPDATE jobs SET knowledge_base = ? WHERE knowledge_base IS NULL OR knowledge_base = ''",
+                (DEFAULT_KNOWLEDGE_BASE,),
+            )
+            conn.execute(
+                "UPDATE jobs SET source = ? WHERE source IS NULL OR source = ''",
+                (DEFAULT_SOURCE,),
+            )
+            conn.execute(
+                "UPDATE jobs SET language = ? WHERE language IS NULL OR language = ''",
+                (DEFAULT_LANGUAGE,),
+            )
             self._ensure_column(conn, "paper_items", "previous_status", "TEXT")
+            self._backfill_upload_hashes(conn)
+            self._refresh_upload_duplicate_flags(conn)
+            self._backfill_item_sequences(conn)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_upload_hash ON jobs(upload_hash)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_items_job ON paper_items(job_id)")
             conn.execute(
                 """
@@ -102,26 +129,65 @@ class PaperStore:
                 )
                 """
             )
+            self._ensure_column(conn, "channel_attempts", "error_category", "TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_attempts_job_channel ON channel_attempts(job_id, channel, run_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_attempts_item ON channel_attempts(item_id)")
 
-    def create_job(self, job_id: str, filename: str, upload_path: Path, dois: Iterable[str]) -> None:
+    def create_job(
+        self,
+        job_id: str,
+        filename: str,
+        upload_path: Path,
+        dois: Iterable[str],
+        knowledge_base: str = "",
+        source: str = "",
+        language: str = "",
+        upload_hash: str = "",
+    ) -> None:
         now = time.time()
         dois = list(dois)
         def operation(conn: sqlite3.Connection) -> None:
+            upload_count = 1
+            duplicate_upload = 0
+            if upload_hash:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS count FROM jobs WHERE upload_hash = ?",
+                    (upload_hash,),
+                ).fetchone()
+                previous_count = row["count"] if row else 0
+                upload_count = previous_count + 1
+                duplicate_upload = 1 if previous_count else 0
             conn.execute(
                 """
-                INSERT INTO jobs (id, filename, upload_path, status, total, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO jobs
+                    (id, filename, upload_path, status, total, knowledge_base, source, language,
+                     upload_hash, upload_count, duplicate_upload, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (job_id, filename, str(upload_path), "queued", len(dois), now, now),
+                (
+                    job_id,
+                    filename,
+                    str(upload_path),
+                    "queued",
+                    len(dois),
+                    knowledge_base,
+                    source,
+                    language,
+                    upload_hash,
+                    upload_count,
+                    duplicate_upload,
+                    now,
+                    now,
+                ),
             )
+            if upload_hash:
+                self._refresh_upload_duplicate_flags(conn, upload_hash)
             conn.executemany(
                 """
-                INSERT OR IGNORE INTO paper_items (job_id, doi, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT OR IGNORE INTO paper_items (job_id, doi, status, sequence, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                [(job_id, doi, "queued", now, now) for doi in dois],
+                [(job_id, doi, "queued", index, now, now) for index, doi in enumerate(dois)],
             )
             self._refresh_counts(conn, job_id)
             self._ensure_phase(conn, job_id, "scihub", "渠道 1：Sci-Hub", len(dois), "queued", now)
@@ -133,11 +199,156 @@ class PaperStore:
             return [dict(row) for row in rows]
         return self._run_read(operation)
 
+    def upload_duplicate_summary(self, upload_hash: str) -> Dict:
+        if not upload_hash:
+            return {"duplicate_upload": False, "upload_count": 1, "previous_count": 0, "matches": []}
+
+        def operation(conn: sqlite3.Connection) -> Dict:
+            rows = conn.execute(
+                """
+                SELECT id, filename, total, completed, status, knowledge_base, source, language,
+                       upload_count, duplicate_upload, created_at
+                FROM jobs
+                WHERE upload_hash = ?
+                ORDER BY created_at DESC, id DESC
+                """,
+                (upload_hash,),
+            ).fetchall()
+            matches = [dict(row) for row in rows]
+            previous_count = len(matches)
+            return {
+                "duplicate_upload": previous_count > 0,
+                "upload_count": previous_count + 1,
+                "previous_count": previous_count,
+                "matches": matches[:5],
+            }
+
+        return self._run_read(operation)
+
+    def migrate_pdf_layout(self, pdf_root: Path, target_dir_for_job: Callable[[Dict], Path]) -> None:
+        pdf_root = Path(pdf_root).resolve()
+
+        def operation(conn: sqlite3.Connection) -> List[Dict]:
+            rows = conn.execute("SELECT * FROM jobs ORDER BY created_at ASC").fetchall()
+            return [dict(row) for row in rows]
+
+        for job in self._run_read(operation):
+            legacy_dir = pdf_root / job["id"]
+            target_dir = Path(target_dir_for_job(job)).resolve()
+            if legacy_dir == target_dir or not legacy_dir.exists() or not legacy_dir.is_dir():
+                continue
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for source in legacy_dir.iterdir():
+                destination = target_dir / source.name
+                if destination.exists():
+                    continue
+                source.rename(destination)
+            if not any(legacy_dir.iterdir()):
+                legacy_dir.rmdir()
+            self._replace_pdf_path_prefix(legacy_dir, target_dir)
+
     def get_job(self, job_id: str) -> Optional[Dict]:
         def operation(conn: sqlite3.Connection) -> Optional[Dict]:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             return dict(row) if row else None
         return self._run_read(operation)
+
+    def _replace_pdf_path_prefix(self, old_dir: Path, new_dir: Path) -> None:
+        old_dir_text = str(old_dir)
+        new_dir_text = str(new_dir)
+
+        def rewrite(path_text: Optional[str]) -> Optional[str]:
+            if not path_text:
+                return path_text
+            path = Path(path_text)
+            try:
+                relative = path.resolve().relative_to(old_dir.resolve())
+            except ValueError:
+                return path_text
+            return str(new_dir / relative)
+
+        def operation(conn: sqlite3.Connection) -> None:
+            item_rows = conn.execute(
+                "SELECT id, pdf_path FROM paper_items WHERE pdf_path IS NOT NULL"
+            ).fetchall()
+            for row in item_rows:
+                new_path = rewrite(row["pdf_path"])
+                if new_path != row["pdf_path"]:
+                    conn.execute("UPDATE paper_items SET pdf_path = ? WHERE id = ?", (new_path, row["id"]))
+
+            attempt_rows = conn.execute(
+                "SELECT id, pdf_path FROM channel_attempts WHERE pdf_path IS NOT NULL"
+            ).fetchall()
+            for row in attempt_rows:
+                new_path = rewrite(row["pdf_path"])
+                if new_path != row["pdf_path"]:
+                    conn.execute("UPDATE channel_attempts SET pdf_path = ? WHERE id = ?", (new_path, row["id"]))
+
+        self._run_write(operation)
+
+    def _backfill_item_sequences(self, conn: sqlite3.Connection) -> None:
+        jobs = conn.execute("SELECT id FROM jobs ORDER BY created_at ASC").fetchall()
+        for job in jobs:
+            rows = conn.execute(
+                """
+                SELECT id
+                FROM paper_items
+                WHERE job_id = ? AND sequence IS NULL
+                ORDER BY id ASC
+                """,
+                (job["id"],),
+            ).fetchall()
+            for index, row in enumerate(rows):
+                conn.execute("UPDATE paper_items SET sequence = ? WHERE id = ?", (index, row["id"]))
+
+    def _backfill_upload_hashes(self, conn: sqlite3.Connection) -> None:
+        rows = conn.execute(
+            """
+            SELECT id, upload_path
+            FROM jobs
+            WHERE upload_hash IS NULL OR upload_hash = ''
+            """
+        ).fetchall()
+        for row in rows:
+            upload_path = Path(row["upload_path"])
+            if not upload_path.exists() or not upload_path.is_file():
+                continue
+            upload_hash = _sha256_file(upload_path)
+            conn.execute(
+                "UPDATE jobs SET upload_hash = ? WHERE id = ?",
+                (upload_hash, row["id"]),
+            )
+
+    def _refresh_upload_duplicate_flags(self, conn: sqlite3.Connection, upload_hash: str = "") -> None:
+        params = []
+        where = "upload_hash IS NOT NULL AND upload_hash != ''"
+        if upload_hash:
+            where += " AND upload_hash = ?"
+            params.append(upload_hash)
+        hashes = conn.execute(
+            f"SELECT DISTINCT upload_hash FROM jobs WHERE {where}",
+            params,
+        ).fetchall()
+        for row in hashes:
+            current_hash = row["upload_hash"]
+            jobs = conn.execute(
+                """
+                SELECT id
+                FROM jobs
+                WHERE upload_hash = ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (current_hash,),
+            ).fetchall()
+            for index, job in enumerate(jobs, start=1):
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET upload_count = ?, duplicate_upload = ?
+                    WHERE id = ?
+                    """,
+                    (index, 1 if index > 1 else 0, job["id"]),
+                )
 
     def get_job_with_items(self, job_id: str) -> Optional[Dict]:
         def operation(conn: sqlite3.Connection) -> Optional[Dict]:
@@ -153,6 +364,38 @@ class PaperStore:
             payload["phases"] = self._phases_for_job(conn, job_id)
             payload["attempts"] = self._latest_attempts_for_job(conn, job_id)
             _apply_counts(payload, _counts_from_items(payload["items"]))
+            return payload
+        return self._run_read(operation)
+
+    def failure_report_data(self, job_id: str) -> Optional[Dict]:
+        def operation(conn: sqlite3.Connection) -> Optional[Dict]:
+            job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not job:
+                return None
+            items = conn.execute(
+                """
+                SELECT *
+                FROM paper_items
+                WHERE job_id = ? AND status != 'success'
+                ORDER BY id ASC
+                """,
+                (job_id,),
+            ).fetchall()
+            attempts = conn.execute(
+                """
+                SELECT ca.*
+                FROM channel_attempts ca
+                JOIN paper_items pi ON pi.id = ca.item_id
+                WHERE ca.job_id = ? AND pi.status != 'success'
+                ORDER BY ca.item_id ASC, ca.started_at ASC, ca.id ASC
+                """,
+                (job_id,),
+            ).fetchall()
+            phases = self._phases_for_job(conn, job_id)
+            payload = dict(job)
+            payload["items"] = [dict(row) for row in items]
+            payload["attempts"] = [dict(row) for row in attempts]
+            payload["phases"] = phases
             return payload
         return self._run_read(operation)
 
@@ -288,22 +531,26 @@ class PaperStore:
     ) -> None:
         now = time.time()
         def operation(conn: sqlite3.Connection) -> None:
+            error_category = classify_error_category(status, error)
             conn.execute(
                 """
                 UPDATE channel_attempts
-                SET status = ?, pdf_path = COALESCE(?, pdf_path), error = ?, finished_at = ?, updated_at = ?
+                SET status = ?, pdf_path = COALESCE(?, pdf_path), error = ?, error_category = ?,
+                    finished_at = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (status, str(pdf_path) if pdf_path else None, error, now, now, attempt_id),
+                (status, str(pdf_path) if pdf_path else None, error, error_category, now, now, attempt_id),
             )
             item_status = keep_item_status or status
+            item_category = classify_error_category(item_status, error)
             conn.execute(
                 """
                 UPDATE paper_items
-                SET status = ?, previous_status = NULL, pdf_path = COALESCE(?, pdf_path), error = ?, updated_at = ?
+                SET status = ?, previous_status = NULL, pdf_path = COALESCE(?, pdf_path),
+                    error = ?, error_category = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (item_status, str(pdf_path) if pdf_path else None, error, now, item_id),
+                (item_status, str(pdf_path) if pdf_path else None, error, item_category, now, item_id),
             )
             self._refresh_phase_counts(conn, job_id, phase_key)
         self._run_write(operation)
@@ -373,7 +620,7 @@ class PaperStore:
             conn.execute(
                 """
                 UPDATE paper_items
-                SET status = 'queued', error = '', updated_at = ?
+                SET status = 'queued', error = '', error_category = '', updated_at = ?
                 WHERE job_id = ? AND status != 'success'
                 """,
                 (now, job_id),
@@ -400,7 +647,7 @@ class PaperStore:
                 conn.execute(
                     """
                     UPDATE paper_items
-                    SET status = 'queued', previous_status = NULL, error = '', updated_at = ?
+                    SET status = 'queued', previous_status = NULL, error = '', error_category = '', updated_at = ?
                     WHERE job_id = ? AND status IN ('failed', 'broken')
                     """,
                     (now, job_id),
@@ -466,13 +713,15 @@ class PaperStore:
     ) -> None:
         now = time.time()
         def operation(conn: sqlite3.Connection) -> None:
+            error_category = classify_error_category(status, error)
             conn.execute(
                 """
                 UPDATE paper_items
-                SET status = ?, previous_status = NULL, pdf_path = COALESCE(?, pdf_path), error = ?, updated_at = ?
+                SET status = ?, previous_status = NULL, pdf_path = COALESCE(?, pdf_path),
+                    error = ?, error_category = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (status, str(pdf_path) if pdf_path else None, error, now, item_id),
+                (status, str(pdf_path) if pdf_path else None, error, error_category, now, item_id),
             )
         self._run_write(operation)
 
@@ -722,6 +971,65 @@ def _apply_counts(job: Dict, counts: Dict[str, int]) -> None:
     job["broken"] = counts.get("broken", 0)
     job["timeout"] = counts.get("timeout", 0)
     job["skipped"] = counts.get("skipped", 0)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def classify_error_category(status: str, error: str = "") -> str:
+    if status == "success":
+        return ""
+    text = (error or "").lower()
+    if "429" in text or "too many requests" in text or "rate limit" in text:
+        return "rate_limit_429"
+    if any(marker in text for marker in ("captcha", "recaptcha", "verify you are human", "access denied", "cloudflare", "访问控制", "人机验证")):
+        return "access_control_403_captcha"
+    if "403" in text or "401" in text or "forbidden" in text or "unauthorized" in text:
+        return "access_control_403_captcha"
+    if "404" in text or "not found" in text or "没有找到 doi" in text:
+        return "not_found_404"
+    if any(
+        marker in text
+        for marker in (
+            "no pdf",
+            "did not find pdf",
+            "pdf link not found",
+            "未找到 pdf",
+            "没有可用 pdf",
+            "没有提供 pdf",
+            "没有返回 pdf",
+            "未返回 pdf",
+        )
+    ):
+        return "no_pdf_link"
+    if any(marker in text for marker in ("不是 pdf", "not a pdf", "text/html", "返回 html", "文件头不是")):
+        return "not_pdf_html"
+    if status == "timeout" or any(marker in text for marker in ("timeout", "timed out", "超时")):
+        return "timeout"
+    if any(
+        marker in text
+        for marker in (
+            "connection reset",
+            "connection aborted",
+            "connectionerror",
+            "ssl",
+            "tls",
+            "dns",
+            "name resolution",
+            "temporary failure",
+            "proxyerror",
+            "网络",
+        )
+    ):
+        return "network_dns_tls_proxy"
+    if status == "broken" or any(marker in text for marker in ("pdf 无法", "pdf 只有", "pdf 文件过小", "损坏", "broken")):
+        return "pdf_validation_broken"
+    return "unknown"
 
 
 class _LockedConnection:

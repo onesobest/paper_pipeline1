@@ -1,0 +1,5 @@
+{
+  "files.encoding": "utf8",
+  "python.defaultInterpreterPath": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+  "terminal.integrated.defaultProfile.windows": "PowerShell"
+}

@@ -1,5 +1,4 @@
 import concurrent.futures
-import hashlib
 import io
 import os
 import re
@@ -8,6 +7,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 import urllib.error
@@ -27,15 +27,22 @@ except Exception:  # pragma: no cover - optional runtime dependency
     pymupdf = None
 
 
-DEFAULT_WORKERS = int(os.environ.get("PAPER_PIPELINE_WORKERS", "32"))
+DEFAULT_WORKERS = int(os.environ.get("PAPER_PIPELINE_WORKERS", "8"))
 DOWNLOAD_TIMEOUT = int(os.environ.get("PAPER_PIPELINE_DOWNLOAD_TIMEOUT", "60"))
-DIRECT_GET_ATTEMPTS = int(os.environ.get("PAPER_PIPELINE_DIRECT_GET_ATTEMPTS", "1"))
-MAX_SCIHUB_URLS = int(os.environ.get("PAPER_PIPELINE_MAX_SCIHUB_URLS", "6"))
+DIRECT_GET_ATTEMPTS = int(os.environ.get("PAPER_PIPELINE_DIRECT_GET_ATTEMPTS", "2"))
+MAX_SCIHUB_URLS = int(os.environ.get("PAPER_PIPELINE_MAX_SCIHUB_URLS", "0"))
+SCIHUB_MIRROR_LIMIT = int(os.environ.get("PAPER_PIPELINE_SCIHUB_MIRROR_LIMIT", "5"))
+SCIHUB_RETRY_BACKOFF = float(os.environ.get("PAPER_PIPELINE_SCIHUB_RETRY_BACKOFF", "2"))
+SCIHUB_SWITCH_MIN_ATTEMPTS = int(os.environ.get("PAPER_PIPELINE_SCIHUB_SWITCH_MIN_ATTEMPTS", "3"))
 MIN_VALID_PDF_PAGES = int(os.environ.get("PAPER_PIPELINE_MIN_VALID_PDF_PAGES", "3"))
 OPENALEX_TIMEOUT = int(os.environ.get("PAPER_PIPELINE_OPENALEX_TIMEOUT", "20"))
+OPENALEX_WORKERS = int(os.environ.get("PAPER_PIPELINE_OPENALEX_WORKERS", "4"))
+HTTP_RETRIES = int(os.environ.get("PAPER_PIPELINE_HTTP_RETRIES", "3"))
+HTTP_BACKOFF_SECONDS = float(os.environ.get("PAPER_PIPELINE_HTTP_BACKOFF_SECONDS", "2"))
 LIBRARY_TIMEOUT = int(os.environ.get("PAPER_PIPELINE_LIBRARY_TIMEOUT", "45"))
 LIBRARY_WORKERS = int(os.environ.get("PAPER_PIPELINE_LIBRARY_WORKERS", "1"))
-CONTACT_EMAIL = os.environ.get("PAPER_PIPELINE_CONTACT_EMAIL", "paper-pipeline@example.local")
+CONTACT_EMAIL = os.environ.get("PAPER_PIPELINE_CONTACT_EMAIL", "paper.pipeline@example.com")
+SEMANTIC_SCHOLAR_API_KEY = os.environ.get("SEMANTIC_SCHOLAR_API_KEY", "").strip()
 PLAYWRIGHT_HEADLESS = os.environ.get("PAPER_PIPELINE_PLAYWRIGHT_HEADLESS", "1").lower() not in {
     "0",
     "false",
@@ -69,6 +76,17 @@ USE_LIBRARY_FALLBACK = os.environ.get("PAPER_PIPELINE_USE_LIBRARY_FALLBACK", "0"
     "on",
 }
 SCIDOWNL_LOCK = threading.Lock()
+
+
+def _normalize_scihub_url(url: str) -> str:
+    url = url.strip()
+    if not url:
+        return ""
+    if not re.match(r"^https?://", url, flags=re.IGNORECASE):
+        url = f"https://{url}"
+    return url.rstrip("/") + "/"
+
+
 SCIHUB_URLS = [
     url.strip()
     for url in os.environ.get(
@@ -76,6 +94,16 @@ SCIHUB_URLS = [
         ",".join(
             [
                 "https://www.sci-hub.su/",
+                "https://sci-hub.ru/",
+                "https://sci-hub.st/",
+                "https://sci-hub.se/",
+                "https://sci-hub.wf/",
+                "https://sci-hub.ee/",
+                "https://sci-hub.shop/",
+                "https://sci-hub.mksa.top/",
+                "https://sci-hub.ren/",
+                "https://sci-hub.red/",
+                "https://sci-hub.box/",
                 "https://sci-hub.sg/",
                 "https://www.sci-hub.jp/",
                 "https://www.sci-hub.st/",
@@ -99,10 +127,62 @@ SCIHUB_URLS = [
 ]
 if MAX_SCIHUB_URLS > 0:
     SCIHUB_URLS = SCIHUB_URLS[:MAX_SCIHUB_URLS]
+SCIHUB_URLS = list(dict.fromkeys(_normalize_scihub_url(url) for url in SCIHUB_URLS))
 PROXY_SERVICE_URL = os.environ.get(
     "IPIDEA_PROXY_URL",
     "http://api.proxy.ipidea.io/getProxyIp?num={num}&tag=static_balance&return_type=txt&lb=1&sb=0&flow=1&protocol=http",
 )
+
+
+class SciHubMirrorPool:
+    def __init__(self, urls: Iterable[str], switch_min_attempts: int = 3):
+        self.urls = [url for url in urls if url]
+        self.switch_min_attempts = max(1, switch_min_attempts)
+        self.active_index = 0
+        self.stats = {url: {"attempts": 0, "success": 0} for url in self.urls}
+        self._lock = threading.Lock()
+
+    def urls_for_request(self) -> List[str]:
+        with self._lock:
+            if not self.urls:
+                return []
+            ordered = self.urls[self.active_index :] + self.urls[: self.active_index]
+            if SCIHUB_MIRROR_LIMIT > 0:
+                return ordered[:SCIHUB_MIRROR_LIMIT]
+            return ordered
+
+    def record_result(self, url: str, success: bool) -> None:
+        with self._lock:
+            if url not in self.stats:
+                return
+            self.stats[url]["attempts"] += 1
+            if success:
+                self.stats[url]["success"] += 1
+                self.active_index = self.urls.index(url)
+                return
+            active_url = self.urls[self.active_index]
+            active_stats = self.stats[active_url]
+            if (
+                url == active_url
+                and active_stats["success"] == 0
+                and active_stats["attempts"] >= self.switch_min_attempts
+            ):
+                self.active_index = (self.active_index + 1) % len(self.urls)
+
+    def snapshot(self) -> List[Dict[str, object]]:
+        with self._lock:
+            return [
+                {
+                    "url": url,
+                    "attempts": self.stats[url]["attempts"],
+                    "success": self.stats[url]["success"],
+                    "active": int(index == self.active_index),
+                }
+                for index, url in enumerate(self.urls)
+            ]
+
+
+SCIHUB_MIRROR_POOL = SciHubMirrorPool(SCIHUB_URLS, SCIHUB_SWITCH_MIN_ATTEMPTS)
 
 
 @dataclass
@@ -112,10 +192,10 @@ class DownloadResult:
     error: str = ""
 
 
-def doi_to_pdf_name(doi: str) -> str:
+def doi_to_pdf_name(doi: str, sequence: int | None = None) -> str:
     safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in doi)
-    digest = hashlib.sha1(doi.encode("utf-8")).hexdigest()[:10]
-    return f"{safe[:120]}_{digest}.pdf"
+    suffix = int(sequence) if sequence is not None else 0
+    return f"{safe[:120]}_{suffix}.pdf"
 
 
 def fetch_proxies(count: int) -> List[Dict[str, str]]:
@@ -201,7 +281,7 @@ def _download_item(
     except Exception as exc:
         print(f"Failed to mark item {item.get('id')} as downloading: {exc}", flush=True)
     try:
-        result = download_func(item["doi"], output_dir, proxy)
+        result = download_func(item["doi"], output_dir, proxy, item.get("sequence"))
     except Exception as exc:
         result = DownloadResult(status="failed", error=str(exc))
     try:
@@ -211,8 +291,13 @@ def _download_item(
     return result
 
 
-def download_one_scihub(doi: str, output_dir: Path, proxy: Optional[Dict[str, str]]) -> DownloadResult:
-    output_path = output_dir / doi_to_pdf_name(doi)
+def download_one_scihub(
+    doi: str,
+    output_dir: Path,
+    proxy: Optional[Dict[str, str]],
+    sequence: int | None = None,
+) -> DownloadResult:
+    output_path = output_dir / doi_to_pdf_name(doi, sequence)
     if output_path.exists() and is_valid_pdf(output_path):
         return DownloadResult(status="success", pdf_path=output_path)
 
@@ -223,11 +308,17 @@ def download_one_scihub(doi: str, output_dir: Path, proxy: Optional[Dict[str, st
     active_proxy = proxy
     saw_process_timeout = False
     attempted_urls = []
-    for scihub_url in SCIHUB_URLS:
+    scihub_urls = SCIHUB_MIRROR_POOL.urls_for_request()
+    if not scihub_urls:
+        return DownloadResult(status="failed", error="未配置 Sci-Hub 镜像网址")
+
+    for scihub_url in scihub_urls:
         attempted_urls.append(scihub_url)
         direct_result = download_via_direct_get(doi, output_path, scihub_url)
         if direct_result.status == "success":
+            SCIHUB_MIRROR_POOL.record_result(scihub_url, success=True)
             return direct_result
+        SCIHUB_MIRROR_POOL.record_result(scihub_url, success=False)
         if direct_result.status == "broken":
             last_broken_error = direct_result.error
         last_error = direct_result.error
@@ -283,11 +374,13 @@ def download_one_scihub(doi: str, output_dir: Path, proxy: Optional[Dict[str, st
 
         if result.returncode == 0 and (stdout or output_path.exists()):
             if is_valid_pdf(output_path):
+                SCIHUB_MIRROR_POOL.record_result(scihub_url, success=True)
                 return DownloadResult(status="success", pdf_path=output_path)
             last_broken_error = "PDF 文件无法打开或内容不完整"
             continue
 
         if output_path.exists() and is_valid_pdf(output_path):
+            SCIHUB_MIRROR_POOL.record_result(scihub_url, success=True)
             return DownloadResult(status="success", pdf_path=output_path)
 
     if last_broken_error:
@@ -300,17 +393,27 @@ def download_one_scihub(doi: str, output_dir: Path, proxy: Optional[Dict[str, st
     )
 
 
-def download_one_openalex(doi: str, output_dir: Path, proxy: Optional[Dict[str, str]] = None) -> DownloadResult:
+def download_one_openalex(
+    doi: str,
+    output_dir: Path,
+    proxy: Optional[Dict[str, str]] = None,
+    sequence: int | None = None,
+) -> DownloadResult:
     del proxy
-    output_path = output_dir / doi_to_pdf_name(doi)
+    output_path = output_dir / doi_to_pdf_name(doi, sequence)
     if output_path.exists() and is_valid_pdf(output_path):
         return DownloadResult(status="success", pdf_path=output_path)
     return download_via_openalex(doi, output_path)
 
 
-def download_one_library(doi: str, output_dir: Path, proxy: Optional[Dict[str, str]] = None) -> DownloadResult:
+def download_one_library(
+    doi: str,
+    output_dir: Path,
+    proxy: Optional[Dict[str, str]] = None,
+    sequence: int | None = None,
+) -> DownloadResult:
     del proxy
-    output_path = output_dir / doi_to_pdf_name(doi)
+    output_path = output_dir / doi_to_pdf_name(doi, sequence)
     if output_path.exists() and is_valid_pdf(output_path):
         return DownloadResult(status="success", pdf_path=output_path)
     return download_via_library_page(doi, output_path)
@@ -322,11 +425,15 @@ download_one = download_one_scihub
 def download_via_direct_get(doi: str, output_path: Path, scihub_url: str) -> DownloadResult:
     target_url = urllib.parse.urljoin(scihub_url, doi)
     last_error = ""
-    for _ in range(DIRECT_GET_ATTEMPTS):
+    attempts = max(1, DIRECT_GET_ATTEMPTS)
+    for attempt_index in range(attempts):
         try:
-            html_bytes, final_url, content_type = _fetch_url(target_url, timeout=DOWNLOAD_TIMEOUT)
+            html_bytes, final_url, content_type = _fetch_url(target_url, timeout=DOWNLOAD_TIMEOUT, retries=1)
         except Exception as exc:
             last_error = f"{scihub_url} GET DOI 页面失败：{exc}"
+            if not _is_retryable_request_error(exc) or attempt_index >= attempts - 1:
+                break
+            time.sleep(SCIHUB_RETRY_BACKOFF * (attempt_index + 1))
             continue
 
         if _looks_like_pdf_bytes(html_bytes, content_type):
@@ -340,17 +447,20 @@ def download_via_direct_get(doi: str, output_path: Path, scihub_url: str) -> Dow
         pdf_url = _extract_pdf_url(html, final_url)
         if not pdf_url:
             last_error = f"{scihub_url} GET 页面未找到 PDF 链接"
-            continue
+            break
 
         try:
-            pdf_bytes, _, pdf_content_type = _fetch_url(pdf_url, referer=final_url, timeout=DOWNLOAD_TIMEOUT)
+            pdf_bytes, _, pdf_content_type = _fetch_url(pdf_url, referer=final_url, timeout=DOWNLOAD_TIMEOUT, retries=1)
         except Exception as exc:
             last_error = f"{scihub_url} PDF 链接下载失败：{exc}"
+            if not _is_retryable_request_error(exc) or attempt_index >= attempts - 1:
+                break
+            time.sleep(SCIHUB_RETRY_BACKOFF * (attempt_index + 1))
             continue
 
         if not _looks_like_pdf_bytes(pdf_bytes, pdf_content_type):
             last_error = f"{scihub_url} PDF 链接返回的不是 PDF"
-            continue
+            break
 
         output_path.write_bytes(pdf_bytes)
         valid, error = validate_pdf(output_path)
@@ -363,54 +473,64 @@ def download_via_direct_get(doi: str, output_path: Path, scihub_url: str) -> Dow
 
 def download_via_openalex(doi: str, output_path: Path) -> DownloadResult:
     candidates = []
-    last_error = ""
+    errors = []
 
     try:
         work = _get_openalex_work(doi)
     except Exception as exc:
         work = None
-        last_error = f"OpenAlex 查询失败：{exc}"
+        errors.append(f"OpenAlex 查询失败：{exc}")
 
     if work:
         candidates.extend(_openalex_pdf_candidates(work))
     else:
-        last_error = last_error or "OpenAlex 没有找到 DOI"
+        errors.append("OpenAlex 没有找到 DOI")
 
-    for fetcher in (_unpaywall_pdf_candidates, _crossref_pdf_candidates):
+    for source_name, fetcher in (
+        ("Unpaywall", _unpaywall_pdf_candidates),
+        ("Crossref", _crossref_pdf_candidates),
+        ("Semantic Scholar", _semantic_scholar_pdf_candidates),
+    ):
         try:
-            candidates.extend(fetcher(doi))
+            source_candidates = fetcher(doi)
+            if source_candidates:
+                candidates.extend(source_candidates)
+            else:
+                errors.append(f"{source_name} 没有提供 PDF 链接")
         except Exception as exc:
-            last_error = f"{fetcher.__name__} 查询失败：{exc}"
+            errors.append(f"{source_name} 查询失败：{exc}")
 
     pmc_result = download_via_europe_pmc(doi, output_path)
     if pmc_result.status == "success":
         return pmc_result
     if pmc_result.error:
-        last_error = pmc_result.error
+        errors.append(pmc_result.error)
 
-    candidates = _dedupe_urls(candidates)
+    candidates = _dedupe_urls([*candidates, _doi_url(doi)])
     if not candidates:
-        return DownloadResult(status="failed", error=last_error or "OA 数据源没有提供 PDF 链接")
+        return DownloadResult(status="failed", error=_join_errors(errors) or "OA 数据源没有提供 PDF 链接")
 
     for pmcid in _pmcids_from_candidates(candidates):
         result = download_via_pmc_oa(pmcid, output_path)
         if result.status == "success":
             return result
-        last_error = result.error
+        if result.error:
+            errors.append(result.error)
 
     for candidate in _prioritize_pdf_candidates(candidates):
         result = download_via_candidate_url(candidate, output_path)
         if result.status == "success":
             return result
-        last_error = result.error
-    return DownloadResult(status="failed", error=last_error or "OA PDF 下载失败")
+        if result.error:
+            errors.append(result.error)
+    return DownloadResult(status="failed", error=_join_errors(errors) or "OA PDF 下载失败")
 
 
 def _get_openalex_work(doi: str) -> Optional[Dict]:
     normalized = _doi_url(doi)
-    headers = {"User-Agent": f"PaperPipeline/0.1 (mailto:{CONTACT_EMAIL})"}
+    headers = _service_headers()
     for value in (normalized, doi):
-        response = requests.get(
+        response = _request_with_retry(
             "https://api.openalex.org/works",
             params={"filter": f"doi:{value}", "per-page": "1"},
             headers=headers,
@@ -424,10 +544,10 @@ def _get_openalex_work(doi: str) -> Optional[Dict]:
 
 
 def _unpaywall_pdf_candidates(doi: str) -> List[str]:
-    response = requests.get(
+    response = _request_with_retry(
         f"https://api.unpaywall.org/v2/{urllib.parse.quote(doi, safe='')}",
         params={"email": CONTACT_EMAIL},
-        headers={"User-Agent": f"PaperPipeline/0.1 (mailto:{CONTACT_EMAIL})"},
+        headers=_service_headers(),
         timeout=OPENALEX_TIMEOUT,
     )
     response.raise_for_status()
@@ -444,9 +564,9 @@ def _unpaywall_pdf_candidates(doi: str) -> List[str]:
 
 
 def _crossref_pdf_candidates(doi: str) -> List[str]:
-    response = requests.get(
+    response = _request_with_retry(
         f"https://api.crossref.org/works/{urllib.parse.quote(doi, safe='')}",
-        headers={"User-Agent": f"PaperPipeline/0.1 (mailto:{CONTACT_EMAIL})"},
+        headers=_service_headers(),
         timeout=OPENALEX_TIMEOUT,
     )
     response.raise_for_status()
@@ -462,12 +582,35 @@ def _crossref_pdf_candidates(doi: str) -> List[str]:
     return candidates
 
 
+def _semantic_scholar_pdf_candidates(doi: str) -> List[str]:
+    headers = _service_headers()
+    if SEMANTIC_SCHOLAR_API_KEY:
+        headers["x-api-key"] = SEMANTIC_SCHOLAR_API_KEY
+    response = _request_with_retry(
+        f"https://api.semanticscholar.org/graph/v1/paper/DOI:{urllib.parse.quote(doi, safe='')}",
+        params={"fields": "openAccessPdf,url,title"},
+        headers=headers,
+        timeout=OPENALEX_TIMEOUT,
+    )
+    if response.status_code == 404:
+        return []
+    response.raise_for_status()
+    payload = response.json()
+    candidates = []
+    open_access_pdf = payload.get("openAccessPdf") or {}
+    if open_access_pdf.get("url"):
+        candidates.append(open_access_pdf["url"])
+    if payload.get("url"):
+        candidates.append(payload["url"])
+    return candidates
+
+
 def download_via_europe_pmc(doi: str, output_path: Path) -> DownloadResult:
     try:
-        response = requests.get(
+        response = _request_with_retry(
             "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
             params={"query": f'DOI:"{doi}"', "format": "json", "pageSize": "1", "resultType": "core"},
-            headers={"User-Agent": f"PaperPipeline/0.1 (mailto:{CONTACT_EMAIL})"},
+            headers=_service_headers(),
             timeout=OPENALEX_TIMEOUT,
         )
         response.raise_for_status()
@@ -498,10 +641,10 @@ def download_via_europe_pmc(doi: str, output_path: Path) -> DownloadResult:
 
 def download_via_pmc_oa(pmcid: str, output_path: Path) -> DownloadResult:
     try:
-        response = requests.get(
+        response = _request_with_retry(
             "https://www.ncbi.nlm.nih.gov/pmc/utils/oa/oa.fcgi",
             params={"id": pmcid},
-            headers={"User-Agent": "PaperPipeline/0.1"},
+            headers=_service_headers(),
             timeout=OPENALEX_TIMEOUT,
         )
         response.raise_for_status()
@@ -914,7 +1057,78 @@ def _looks_like_pdf_link(url: str) -> bool:
     return any(marker in lower for marker in markers)
 
 
-def _fetch_url(url: str, referer: Optional[str] = None, timeout: int = DOWNLOAD_TIMEOUT):
+def _service_headers() -> Dict[str, str]:
+    return {"User-Agent": f"PaperPipeline/0.1 (mailto:{CONTACT_EMAIL})"}
+
+
+def _request_with_retry(
+    url: str,
+    params: Optional[Dict] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: int = OPENALEX_TIMEOUT,
+    allow_redirects: bool = True,
+    retries: Optional[int] = None,
+) -> requests.Response:
+    attempts = max(1, HTTP_RETRIES if retries is None else retries)
+    last_error = None
+    for attempt_index in range(attempts):
+        try:
+            response = requests.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=timeout,
+                allow_redirects=allow_redirects,
+            )
+            if not _is_retryable_status(response.status_code) or attempt_index >= attempts - 1:
+                return response
+            time.sleep(_retry_delay(response, attempt_index))
+        except Exception as exc:
+            last_error = exc
+            if not _is_retryable_request_error(exc) or attempt_index >= attempts - 1:
+                raise
+            time.sleep(HTTP_BACKOFF_SECONDS * (2**attempt_index))
+    if last_error:
+        raise last_error
+    raise RuntimeError(f"GET {url} failed without response")
+
+
+def _retry_delay(response: requests.Response, attempt_index: int) -> float:
+    retry_after = response.headers.get("Retry-After")
+    if retry_after:
+        try:
+            return max(0.0, float(retry_after))
+        except ValueError:
+            pass
+    return HTTP_BACKOFF_SECONDS * (2**attempt_index)
+
+
+def _is_retryable_status(status_code: int) -> bool:
+    return status_code in {429, 500, 502, 503, 504}
+
+
+def _is_retryable_request_error(exc: Exception) -> bool:
+    if isinstance(exc, requests.HTTPError):
+        response = exc.response
+        return bool(response is not None and _is_retryable_status(response.status_code))
+    return isinstance(
+        exc,
+        (
+            requests.Timeout,
+            requests.ConnectionError,
+            requests.exceptions.SSLError,
+            urllib.error.URLError,
+            TimeoutError,
+        ),
+    )
+
+
+def _fetch_url(
+    url: str,
+    referer: Optional[str] = None,
+    timeout: int = DOWNLOAD_TIMEOUT,
+    retries: Optional[int] = None,
+):
     if url.startswith("ftp://"):
         content = _fetch_binary_url(url, timeout=timeout)
         return content, url, "application/octet-stream"
@@ -923,7 +1137,7 @@ def _fetch_url(url: str, referer: Optional[str] = None, timeout: int = DOWNLOAD_
     }
     if referer:
         headers["Referer"] = referer
-    response = requests.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+    response = _request_with_retry(url, headers=headers, timeout=timeout, allow_redirects=True, retries=retries)
     response.raise_for_status()
     return response.content, response.url, response.headers.get("Content-Type", "")
 
@@ -932,7 +1146,7 @@ def _fetch_binary_url(url: str, timeout: int = DOWNLOAD_TIMEOUT) -> bytes:
     if url.startswith("ftp://"):
         with urllib.request.urlopen(url, timeout=timeout) as response:
             return response.read()
-    response = requests.get(
+    response = _request_with_retry(
         url,
         headers={"User-Agent": "Mozilla/5.0", "Accept": "application/pdf,application/gzip,*/*"},
         timeout=timeout,
@@ -1045,6 +1259,17 @@ def _compact_error(error: str) -> str:
     ]
     text = " | ".join(important[-4:] or lines[-4:])
     return text[:500]
+
+
+def _join_errors(errors: Iterable[str]) -> str:
+    deduped = []
+    seen = set()
+    for error in errors:
+        text = _compact_error(error)
+        if text and text not in seen:
+            deduped.append(text)
+            seen.add(text)
+    return "；".join(deduped[-8:])
 
 
 class _PdfLinkParser(HTMLParser):

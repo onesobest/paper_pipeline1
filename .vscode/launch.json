@@ -1,0 +1,27 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Open Paper Pipeline in Browser",
+      "type": "chrome",
+      "request": "launch",
+      "url": "http://127.0.0.1:5173",
+      "webRoot": "${workspaceFolder}\\frontend\\src",
+      "preLaunchTask": "Run Web App"
+    },
+    {
+      "name": "Debug Backend Only",
+      "type": "python",
+      "request": "launch",
+      "program": "${workspaceFolder}\\web_app.py",
+      "args": [
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000"
+      ],
+      "console": "integratedTerminal",
+      "justMyCode": true
+    }
+  ]
+}

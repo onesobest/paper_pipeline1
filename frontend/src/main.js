@@ -9,6 +9,9 @@ const state = {
   pollTimer: null,
   selectedPdf: "",
   exportStatus: null,
+  duplicateResolver: null,
+  selectedUploadCheck: null,
+  uploadCheckToken: 0,
 };
 
 const statusLabels = {
@@ -26,6 +29,19 @@ const statusLabels = {
 };
 
 const itemStatuses = ["all", "queued", "downloading", "success", "failed", "broken", "timeout"];
+const knowledgeBaseLabels = {
+  vaccine_vector: "疫苗载体",
+  antigen_antibody_detection: "抗原抗体检测",
+};
+const sourceLabels = {
+  cnki: "CNKI",
+  wos: "WOS",
+  unknown: "未知来源",
+};
+const languageLabels = {
+  zh: "中文",
+  en: "英文",
+};
 
 document.querySelector("#app").innerHTML = `
   <main class="shell">
@@ -38,8 +54,18 @@ document.querySelector("#app").innerHTML = `
         </div>
       </div>
       <form id="upload-form" class="upload">
-        <input id="file-input" name="file" type="file" accept=".csv,.xlsx" />
-        <button type="submit">上传</button>
+        <div id="upload-dropzone" class="dropzone" tabindex="0">
+          <input id="file-input" name="file" type="file" accept=".csv,.xlsx" />
+          <div class="dropzone-copy">
+            <strong>拖拽文件到这里</strong>
+            <span id="selected-file-name">支持 CSV / XLSX，也可点击选择</span>
+          </div>
+        </div>
+        <div id="selected-upload-card" class="selected-upload-card hidden"></div>
+        <div class="upload-actions">
+          <button id="upload-submit" type="submit">上传</button>
+          <button id="clear-upload" type="button" class="clear-upload">清空</button>
+        </div>
       </form>
       <div class="side-head">
         <span>任务</span>
@@ -53,6 +79,7 @@ document.querySelector("#app").innerHTML = `
         <div class="title-block">
           <h2 id="job-title">未选择任务</h2>
           <div id="job-meta" class="subtle">-</div>
+          <div id="job-save-path" class="save-path">保存路径：-</div>
         </div>
         <div class="actions">
           <button id="resume-job" type="button" class="secondary" disabled>继续下载</button>
@@ -121,13 +148,34 @@ document.querySelector("#app").innerHTML = `
         <pre id="detail-message"></pre>
       </div>
     </div>
+    <div id="duplicate-modal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-box duplicate-modal-box">
+        <div class="modal-head">
+          <strong>重复上传</strong>
+          <button id="close-duplicate" type="button" class="icon-button">×</button>
+        </div>
+        <div class="duplicate-body">
+          <p id="duplicate-message"></p>
+          <div id="duplicate-matches" class="duplicate-matches"></div>
+        </div>
+        <div class="modal-actions">
+          <button id="cancel-duplicate" type="button" class="secondary">取消</button>
+          <button id="confirm-duplicate" type="button" class="danger-action">确认下载</button>
+        </div>
+      </div>
+    </div>
   </main>
 `;
 
 const el = {
   serverState: document.querySelector("#server-state"),
   form: document.querySelector("#upload-form"),
+  dropzone: document.querySelector("#upload-dropzone"),
   file: document.querySelector("#file-input"),
+  selectedFileName: document.querySelector("#selected-file-name"),
+  selectedUploadCard: document.querySelector("#selected-upload-card"),
+  uploadSubmit: document.querySelector("#upload-submit"),
+  clearUpload: document.querySelector("#clear-upload"),
   jobsList: document.querySelector("#jobs-list"),
   refresh: document.querySelector("#refresh-jobs"),
   resume: document.querySelector("#resume-job"),
@@ -140,6 +188,7 @@ const el = {
   phases: document.querySelector("#phase-strip"),
   title: document.querySelector("#job-title"),
   meta: document.querySelector("#job-meta"),
+  savePath: document.querySelector("#job-save-path"),
   search: document.querySelector("#search-input"),
   tabs: document.querySelector("#status-tabs"),
   body: document.querySelector("#items-body"),
@@ -152,6 +201,12 @@ const el = {
   closeDetail: document.querySelector("#close-detail"),
   detailDoi: document.querySelector("#detail-doi"),
   detailMessage: document.querySelector("#detail-message"),
+  duplicateModal: document.querySelector("#duplicate-modal"),
+  closeDuplicate: document.querySelector("#close-duplicate"),
+  cancelDuplicate: document.querySelector("#cancel-duplicate"),
+  confirmDuplicate: document.querySelector("#confirm-duplicate"),
+  duplicateMessage: document.querySelector("#duplicate-message"),
+  duplicateMatches: document.querySelector("#duplicate-matches"),
   metrics: {
     total: document.querySelector("#metric-total"),
     success: document.querySelector("#metric-success"),
@@ -165,6 +220,40 @@ const el = {
 };
 
 el.form.addEventListener("submit", uploadFile);
+el.file.addEventListener("change", inspectSelectedFile);
+el.clearUpload.addEventListener("click", clearSelectedUpload);
+el.dropzone.addEventListener("click", (event) => {
+  if (event.target !== el.file) el.file.click();
+});
+el.dropzone.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" || event.key === " ") {
+    event.preventDefault();
+    el.file.click();
+  }
+});
+["dragenter", "dragover"].forEach((type) => {
+  el.dropzone.addEventListener(type, (event) => {
+    event.preventDefault();
+    el.dropzone.classList.add("drag-over");
+  });
+});
+["dragleave", "drop"].forEach((type) => {
+  el.dropzone.addEventListener(type, (event) => {
+    event.preventDefault();
+    el.dropzone.classList.remove("drag-over");
+  });
+});
+el.dropzone.addEventListener("drop", (event) => {
+  const file = Array.from(event.dataTransfer?.files || []).find(isSupportedUploadFile);
+  if (!file) {
+    alert("请选择 .csv 或 .xlsx 文件");
+    return;
+  }
+  const transfer = new DataTransfer();
+  transfer.items.add(file);
+  el.file.files = transfer.files;
+  inspectSelectedFile();
+});
 el.refresh.addEventListener("click", refreshAll);
 el.resume.addEventListener("click", resumeJob);
 el.retryScihub.addEventListener("click", () => retryChannel("scihub"));
@@ -172,8 +261,14 @@ el.retryOpenalex.addEventListener("click", () => retryChannel("openalex"));
 el.retryLibrary.addEventListener("click", () => retryChannel("library"));
 el.exportSuccess.addEventListener("click", startSuccessExport);
 el.closeDetail.addEventListener("click", closeDetail);
+el.closeDuplicate.addEventListener("click", () => closeDuplicateConfirm(false));
+el.cancelDuplicate.addEventListener("click", () => closeDuplicateConfirm(false));
+el.confirmDuplicate.addEventListener("click", () => closeDuplicateConfirm(true));
 el.modal.addEventListener("click", (event) => {
   if (event.target === el.modal) closeDetail();
+});
+el.duplicateModal.addEventListener("click", (event) => {
+  if (event.target === el.duplicateModal) closeDuplicateConfirm(false);
 });
 el.search.addEventListener("input", () => {
   state.query = el.search.value.trim().toLowerCase();
@@ -200,21 +295,80 @@ function renderTabs() {
   });
 }
 
+function isSupportedUploadFile(file) {
+  return /\.(csv|xlsx)$/i.test(file?.name || "");
+}
+
+function renderSelectedFile(check = state.selectedUploadCheck) {
+  const file = el.file.files[0];
+  el.selectedFileName.textContent = file ? file.name : "支持 CSV / XLSX，也可点击选择";
+  el.clearUpload.disabled = !file;
+  if (!file) {
+    el.selectedUploadCard.className = "selected-upload-card hidden";
+    el.selectedUploadCard.innerHTML = "";
+    return;
+  }
+
+  const duplicate = Boolean(check?.duplicate_upload);
+  const statusText = check?.checking ? "检查中" : `已上传 ${Number(check?.previous_count || 0)} 次`;
+  const totalText = check?.total ? ` · ${Number(check.total).toLocaleString()} DOI` : "";
+  const sizeText = formatBytes(file.size);
+  const badge = duplicate ? `<em class="duplicate-badge">重复</em>` : "";
+  const errorText = check?.error ? `<span class="selected-file-error">${escapeHtml(check.error)}</span>` : "";
+  el.selectedUploadCard.className = `selected-upload-card ${duplicate ? "duplicate" : ""}`;
+  el.selectedUploadCard.innerHTML = `
+    <div class="selected-file-row">
+      <strong>${escapeHtml(file.name)}</strong>
+      <span>${statusText}${totalText}</span>
+      ${badge}
+      <small>${sizeText}</small>
+    </div>
+    ${errorText}
+  `;
+}
+
+async function inspectSelectedFile() {
+  const file = el.file.files[0];
+  state.selectedUploadCheck = null;
+  const token = ++state.uploadCheckToken;
+  renderSelectedFile({ checking: Boolean(file) });
+  if (!file) return;
+  try {
+    const check = await checkUpload(file);
+    if (token !== state.uploadCheckToken) return;
+    state.selectedUploadCheck = check;
+    renderSelectedFile(check);
+  } catch (error) {
+    if (token !== state.uploadCheckToken) return;
+    state.selectedUploadCheck = { error: error.message, previous_count: 0, duplicate_upload: false };
+    renderSelectedFile(state.selectedUploadCheck);
+  }
+}
+
+function clearSelectedUpload() {
+  state.uploadCheckToken += 1;
+  state.selectedUploadCheck = null;
+  el.file.value = "";
+  renderSelectedFile();
+}
+
 async function uploadFile(event) {
   event.preventDefault();
   const file = el.file.files[0];
   if (!file) return;
-  const formData = new FormData();
-  formData.append("file", file);
-  const button = el.form.querySelector("button");
+  const button = el.uploadSubmit;
   button.disabled = true;
-  button.textContent = "上传中";
+  button.textContent = "检查重复中";
   try {
-    const response = await fetch("/api/jobs", { method: "POST", body: formData });
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.error || "上传失败");
+    const check = state.selectedUploadCheck && !state.selectedUploadCheck.error ? state.selectedUploadCheck : await checkUpload(file);
+    if (check.duplicate_upload) {
+      const confirmed = await confirmDuplicateUpload(check);
+      if (!confirmed) return;
+    }
+    button.textContent = "上传中";
+    const payload = await createUploadJob(file);
     state.currentJobId = payload.job_id;
-    el.file.value = "";
+    clearSelectedUpload();
     await refreshAll();
     startPolling();
   } catch (error) {
@@ -223,6 +377,24 @@ async function uploadFile(event) {
     button.disabled = false;
     button.textContent = "上传";
   }
+}
+
+async function checkUpload(file) {
+  const formData = new FormData();
+  formData.append("file", file);
+  const response = await fetch("/api/uploads/check", { method: "POST", body: formData });
+  const payload = await response.json();
+  if (!response.ok) throw new Error(payload.error || "重复检查失败");
+  return payload;
+}
+
+async function createUploadJob(file) {
+  const formData = new FormData();
+  formData.append("file", file);
+  const response = await fetch("/api/jobs", { method: "POST", body: formData });
+  const payload = await response.json();
+  if (!response.ok) throw new Error(payload.error || "上传失败");
+  return payload;
 }
 
 async function retryChannel(channel) {
@@ -235,7 +407,7 @@ async function retryChannel(channel) {
   const button = buttonByChannel[channel];
   button.disabled = true;
   try {
-    const response = await fetch(`/api/jobs/${state.currentJobId}/retry/${channel}`, { method: "POST" });
+    const response = await fetch(`/api/jobs/${jobPath(state.currentJobId)}/retry/${channel}`, { method: "POST" });
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.error || "重试失败");
     await loadJob(state.currentJobId);
@@ -251,7 +423,7 @@ async function resumeJob() {
   if (!state.currentJobId) return;
   el.resume.disabled = true;
   try {
-    const response = await fetch(`/api/jobs/${state.currentJobId}/resume`, { method: "POST" });
+    const response = await fetch(`/api/jobs/${jobPath(state.currentJobId)}/resume`, { method: "POST" });
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.error || "继续下载失败");
     await loadJob(state.currentJobId);
@@ -267,7 +439,7 @@ async function startSuccessExport() {
   if (!state.currentJobId) return;
   el.exportSuccess.disabled = true;
   try {
-    const response = await fetch(`/api/jobs/${state.currentJobId}/export/success`, { method: "POST" });
+    const response = await fetch(`/api/jobs/${jobPath(state.currentJobId)}/export/success`, { method: "POST" });
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.error || "导出失败");
     state.exportStatus = payload;
@@ -300,7 +472,7 @@ async function loadJobs() {
 }
 
 async function loadJob(jobId) {
-  const response = await fetch(`/api/jobs/${jobId}`);
+  const response = await fetch(`/api/jobs/${jobPath(jobId)}`);
   if (!response.ok) return;
   state.currentJob = await response.json();
   state.currentJobId = jobId;
@@ -313,7 +485,7 @@ async function loadJob(jobId) {
 
 async function loadExportStatus(jobId) {
   try {
-    const response = await fetch(`/api/jobs/${jobId}/export/success`);
+    const response = await fetch(`/api/jobs/${jobPath(jobId)}/export/success`);
     if (!response.ok) return;
     state.exportStatus = await response.json();
     renderExportStatus();
@@ -331,10 +503,13 @@ function renderJobs() {
   el.jobsList.innerHTML = state.jobs
     .map((job) => {
       const pct = job.total ? Math.round((job.completed / job.total) * 100) : 0;
+      const duplicate = isDuplicateJob(job);
+      const duplicateLabel = duplicate ? `<em class="duplicate-badge">重复 · 第 ${Number(job.upload_count || 1)} 次</em>` : "";
       return `
-        <button type="button" class="job-card ${job.id === state.currentJobId ? "active" : ""}" data-id="${job.id}">
-          <strong>${escapeHtml(job.filename)}</strong>
-          <span>${statusLabels[job.status] || job.status} · ${job.completed}/${job.total} · ${pct}%</span>
+        <button type="button" class="job-card ${job.id === state.currentJobId ? "active" : ""} ${duplicate ? "duplicate" : ""}" data-id="${job.id}">
+          <strong><span>${escapeHtml(job.filename)}</span>${duplicateLabel}</strong>
+          <span>${jobLibraryLabel(job)} · ${statusLabels[job.status] || job.status} · ${job.completed}/${job.total} · ${pct}%</span>
+          <span class="upload-count">上传次数：${Number(job.upload_count || 1)}</span>
           <i style="width:${pct}%"></i>
         </button>`;
     })
@@ -350,7 +525,10 @@ function renderJob() {
   const active = countItems("downloading");
   const pct = job.total ? Math.round((job.completed / job.total) * 100) : 0;
   el.title.textContent = job.filename;
-  el.meta.textContent = `${statusLabels[job.status] || job.status} · ${job.message || "等待调度"} · ${formatTime(job.created_at)}`;
+  const duplicateText = isDuplicateJob(job) ? ` · 重复上传 · 第 ${Number(job.upload_count || 1)} 次` : ` · 上传次数 ${Number(job.upload_count || 1)}`;
+  el.meta.textContent = `${jobLibraryLabel(job)} · ${statusLabels[job.status] || job.status}${duplicateText} · ${job.message || "等待调度"} · ${formatTime(job.created_at)}`;
+  el.savePath.textContent = `保存路径：${job.pdf_output_path || "-"}`;
+  el.savePath.title = job.pdf_output_path || "";
   el.resume.disabled = job.total <= 0 || job.completed >= job.total;
   const retryable = Number(job.failed || 0) + Number(job.broken || 0);
   const isBusy = ["running", "queued"].includes(job.status);
@@ -451,7 +629,7 @@ function renderItems() {
   el.body.innerHTML = rows
     .slice(0, 1000)
     .map((item) => {
-      const pdfUrl = item.status === "success" ? `/api/pdfs/${job.id}/${item.id}` : "";
+      const pdfUrl = item.status === "success" ? `/api/pdfs/${jobPath(job.id)}/${item.id}` : "";
       return `
         <tr>
           <td class="doi">${escapeHtml(item.doi)}</td>
@@ -500,6 +678,34 @@ function closeDetail() {
   el.modal.classList.add("hidden");
 }
 
+function confirmDuplicateUpload(check) {
+  el.duplicateMessage.textContent = `检测到这个文件以前已经上传过 ${check.previous_count || 1} 次。本次将记录为第 ${check.upload_count || 2} 次上传，确认后才会开始新的下载任务。`;
+  el.duplicateMatches.innerHTML = (check.matches || [])
+    .map(
+      (job) => `
+        <div class="duplicate-match">
+          <strong>${escapeHtml(job.filename || job.id)}</strong>
+          <span>${jobLibraryLabel(job)} · ${statusLabels[job.status] || job.status} · ${job.completed || 0}/${job.total || 0} · ${formatTime(job.created_at)}</span>
+        </div>`,
+    )
+    .join("");
+  if (!el.duplicateMatches.innerHTML) {
+    el.duplicateMatches.innerHTML = `<div class="duplicate-match"><span>没有找到可展示的历史任务，但文件指纹已存在。</span></div>`;
+  }
+  el.duplicateModal.classList.remove("hidden");
+  return new Promise((resolve) => {
+    state.duplicateResolver = resolve;
+  });
+}
+
+function closeDuplicateConfirm(confirmed) {
+  if (el.duplicateModal.classList.contains("hidden")) return;
+  el.duplicateModal.classList.add("hidden");
+  const resolver = state.duplicateResolver;
+  state.duplicateResolver = null;
+  if (resolver) resolver(Boolean(confirmed));
+}
+
 function countItems(status) {
   return (state.currentJob?.items || []).filter((item) => item.status === status).length;
 }
@@ -540,6 +746,21 @@ function formatBytes(value) {
   return `${bytes} B`;
 }
 
+function jobLibraryLabel(job) {
+  const knowledgeBase = knowledgeBaseLabels[job.knowledge_base] || "未分类知识库";
+  const source = sourceLabels[job.source] || "未知来源";
+  const language = languageLabels[job.language] || "未分类语言";
+  return `${knowledgeBase}/${source}/${language}`;
+}
+
+function isDuplicateJob(job) {
+  return Boolean(Number(job?.duplicate_upload || 0) || Number(job?.upload_count || 1) > 1);
+}
+
+function jobPath(jobId) {
+  return encodeURIComponent(jobId || "");
+}
+
 function channelLabel(channel) {
   return {
     scihub: "渠道 1 Sci-Hub",
@@ -550,4 +771,5 @@ function channelLabel(channel) {
 }
 
 initTabs();
+renderSelectedFile();
 refreshAll().then(startPolling);

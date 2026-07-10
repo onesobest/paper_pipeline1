@@ -6,6 +6,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional
+from urllib.parse import quote
 
 
 @dataclass
@@ -81,7 +82,7 @@ class ExportManager:
         path = self.zip_path(job_id)
         if path.exists():
             payload["size"] = path.stat().st_size
-            payload["download_url"] = f"/api/exports/{job_id}/success-pdfs.zip"
+            payload["download_url"] = f"/api/exports/{quote(job_id, safe='')}/success-pdfs.zip"
             if payload.get("status") != "running":
                 payload["status"] = "ready"
         else:
