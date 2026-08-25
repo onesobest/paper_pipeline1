@@ -13,6 +13,7 @@
       "name": "Debug Backend Only",
       "type": "python",
       "request": "launch",
+      "python": "${workspaceFolder}\\.venv_paperline\\Scripts\\python.exe",
       "program": "${workspaceFolder}\\web_app.py",
       "args": [
         "--host",
@@ -20,6 +21,9 @@
         "--port",
         "8000"
       ],
+      "env": {
+        "PYTHONUNBUFFERED": "1"
+      },
       "console": "integratedTerminal",
       "justMyCode": true
     }

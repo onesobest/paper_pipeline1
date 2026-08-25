@@ -44,6 +44,7 @@ docker compose up -d
 
 - `data/uploads/`
 - `data/pdfs/`
+- `data/paper_metadata/`
 - `data/exports/`
 - `data/failure_details/`
 - `data/paper_pipeline.sqlite3`

@@ -95,6 +95,8 @@ class ExportManager:
         tmp = target.with_suffix(".zip.tmp")
         target.parent.mkdir(parents=True, exist_ok=True)
         items = self.store.success_items_with_pdfs(job_id)
+        job = self.store.get_job(job_id) or {}
+        job_pdf_root = Path(job.get("output_root") or self.pdf_root).resolve()
         self._set_status(job_id, total=len(items), message=f"正在压缩 {len(items)} 个成功 PDF")
 
         manifest_rows = []
@@ -109,7 +111,7 @@ class ExportManager:
                     if not pdf_path or not pdf_path.exists():
                         skipped += 1
                         reason = "PDF 文件不存在"
-                    elif not self._is_pdf_under_root(pdf_path):
+                    elif not self._is_pdf_under_root(pdf_path, job_pdf_root):
                         skipped += 1
                         reason = "PDF 路径不在数据目录内"
                     else:
@@ -160,8 +162,8 @@ class ExportManager:
             with self._lock:
                 self._threads.pop(job_id, None)
 
-    def _is_pdf_under_root(self, pdf_path: Path) -> bool:
-        root = self.pdf_root.resolve()
+    def _is_pdf_under_root(self, pdf_path: Path, root: Optional[Path] = None) -> bool:
+        root = Path(root or self.pdf_root).resolve()
         return pdf_path == root or root in pdf_path.parents
 
     def _set_status(self, job_id: str, **changes) -> None:

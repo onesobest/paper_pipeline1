@@ -9,21 +9,39 @@ from typing import Iterable, List
 
 DOI_VALUE_PATTERN = re.compile(r"(10\.\d{4,9}/[-._;()/:A-Z0-9]+)", re.IGNORECASE)
 
+PAPER_FIELD_ALIASES = {
+    "source_record_id": {"source_record_id", "record_id", "ut", "accession number"},
+    "source_title": {"source_title", "title", "article title", "document title", "篇名", "题名", "标题"},
+    "source_abstract": {"source_abstract", "abstract", "摘要"},
+    "source_keywords": {"source_keywords", "keywords", "author keywords", "关键词"},
+    "source_authors": {"source_authors", "authors", "author full names", "作者"},
+    "source_year": {"source_year", "year", "publication year", "年份", "出版年"},
+    "parse_status": {"parse_status"},
+    "parse_reason": {"parse_reason"},
+    "metadata_completeness": {"metadata_completeness"},
+}
+
 
 class DoiParseError(ValueError):
     pass
 
 
 def parse_dois_from_upload(filename: str, content: bytes) -> List[str]:
+    return [paper["doi"] for paper in parse_papers_from_upload(filename, content)]
+
+
+def parse_papers_from_upload(filename: str, content: bytes) -> List[dict]:
+    return _extract_papers_from_rows(read_rows_from_upload(filename, content))
+
+
+def read_rows_from_upload(filename: str, content: bytes) -> List[List[str]]:
+    """Read the first worksheet/table without discarding non-DOI source columns."""
     suffix = os.path.splitext(filename.lower())[1]
     if suffix == ".csv":
-        rows = _read_csv_rows(content)
+        return _read_csv_rows(content)
     elif suffix == ".xlsx":
-        rows = _read_xlsx_rows(content)
-    else:
-        raise DoiParseError("仅支持 .csv 和 .xlsx 文件")
-
-    return _extract_dois_from_rows(rows)
+        return _read_xlsx_rows(content)
+    raise DoiParseError("仅支持 .csv 和 .xlsx 文件")
 
 
 def normalize_doi(value: object) -> str:
@@ -45,6 +63,10 @@ def normalize_doi(value: object) -> str:
 
 
 def _extract_dois_from_rows(rows: Iterable[List[str]]) -> List[str]:
+    return [paper["doi"] for paper in _extract_papers_from_rows(rows)]
+
+
+def _extract_papers_from_rows(rows: Iterable[List[str]]) -> List[dict]:
     rows = list(rows)
     if not rows:
         raise DoiParseError("文件为空")
@@ -61,8 +83,18 @@ def _extract_dois_from_rows(rows: Iterable[List[str]]) -> List[str]:
     if header_index is None or doi_column_index is None:
         raise DoiParseError("没有找到 doi 列，请确认表头中包含 doi")
 
+    header = rows[header_index]
+    header_lookup = {str(cell).strip().lower(): index for index, cell in enumerate(header)}
+
+    def column_for(aliases: set[str]):
+        for alias in aliases:
+            if alias in header_lookup:
+                return header_lookup[alias]
+        return None
+
+    field_columns = {field: column_for(aliases) for field, aliases in PAPER_FIELD_ALIASES.items()}
     seen = set()
-    dois = []
+    papers = []
     for row in rows[header_index + 1 :]:
         if doi_column_index >= len(row):
             continue
@@ -72,11 +104,18 @@ def _extract_dois_from_rows(rows: Iterable[List[str]]) -> List[str]:
         key = doi.lower()
         if key not in seen:
             seen.add(key)
-            dois.append(doi)
+            paper = {"doi": doi}
+            for field, column_index in field_columns.items():
+                paper[field] = (
+                    str(row[column_index]).strip()
+                    if column_index is not None and column_index < len(row)
+                    else ""
+                )
+            papers.append(paper)
 
-    if not dois:
+    if not papers:
         raise DoiParseError("doi 列中没有解析到有效 DOI")
-    return dois
+    return papers
 
 
 def _read_csv_rows(content: bytes) -> List[List[str]]:

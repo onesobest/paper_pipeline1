@@ -1,0 +1,210 @@
+{
+  "_meta": {
+    "version": "2026-07-31-client-confirmation-v9",
+    "description": "落实《论文下载确认(2)》：检测方法类人类医学可保留，病例/仅测序/仅生物标志物排除；材料表征不再单独作为排除证据；完整全文单一非核心段落命中按背景引用处理。"
+  },
+  "antigen_antibody_detection": {
+    "strong_positive": [
+      "antigen detection", "antibody detection", "antigen-antibody", "antigen antibody",
+      "immunoassay", "immunodiagn", "serological diagn", "serodiagn", "serological assay",
+      "antibody assay", "antigen assay", "enzyme-linked immunosorbent", "elisa",
+      "lateral flow immun", "immunochromatograph", "immunosensor", "antibody-based detection",
+      "抗原检测", "抗体检测", "抗原抗体", "免疫检测", "免疫诊断", "血清学诊断",
+      "酶联免疫", "免疫层析", "免疫传感",
+      "pcr", "polymerase chain reaction", "rt-pcr", "rt pcr", "qpcr", "q-pcr",
+      "lamp assay", "loop-mediated isothermal", "sequencing", "nucleic acid detection",
+      "molecular detection", "epidemiology", "epidemiological", "prevalence", "seroprevalence",
+      "surveillance", "pathogen typing", "molecular typing", "pathogen transmission",
+      "pathogenesis", "virulence", "antimicrobial resistance", "drug resistance",
+      "antigen structure", "antibody function", "epitope", "immune mechanism",
+      "protein expression", "protein purification", "antibody production", "antibody preparation",
+      "mycotoxin", "aflatoxin", "drug residue", "antibiotic residue", "veterinary drug residue",
+      "biomarker detection", "tumor immunodetection", "cancer biomarker", "western blot",
+      "immunofluorescence", "immunohistochemistry", "neutralization assay", "neutralisation assay",
+      "聚合酶链式反应", "核酸检测", "核酸扩增", "测序", "流行病学", "流行率",
+      "血清流行率", "监测", "病原分型", "分子分型", "病原传播", "致病机制", "毒力",
+      "耐药性", "抗原结构", "抗体功能", "表位", "免疫机制", "蛋白表达", "蛋白纯化",
+      "抗体制备", "抗体生产", "真菌毒素", "黄曲霉毒素", "药物残留", "抗生素残留",
+      "兽药残留", "生物标志物检测", "肿瘤免疫检测", "蛋白质印迹", "免疫荧光",
+      "免疫组化", "免疫组织化学", "中和试验"
+    ],
+    "document_positive": [
+      "非洲猪瘟病毒", "猪瘟病毒", "猪繁殖与呼吸综合征病毒", "猪圆环病毒2型",
+      "猪伪狂犬病病毒", "猪流行性腹泻病毒", "猪传染性胃肠炎病毒", "猪德尔塔冠状病毒",
+      "猪流感", "胞内劳森菌", "胸膜肺炎放线杆菌", "副猪嗜血杆菌", "猪链球菌", "猪支原体",
+      "沙门氏菌", "禽流感病毒", "H5亚型", "H7亚型", "H9亚型", "新城疫病毒",
+      "传染性法氏囊病病毒", "鸡传染性支气管炎病毒", "禽腺病毒", "鸡毒支原体", "鸡白痢沙门氏菌",
+      "鸭瘟病毒", "鸭肝炎病毒", "鸭坦布苏病毒", "鸭圆环病毒", "鸭呼肠孤病毒",
+      "小鹅瘟", "番鸭细小病毒", "鸭传染性浆膜炎", "鸭巴氏杆菌病", "鹅副黏病毒病",
+      "水禽流感", "鸭冠状病毒", "牛病毒性腹泻病毒", "牛传染性鼻气管炎病毒",
+      "牛支原体", "布鲁氏菌", "牛结核分枝杆菌", "口蹄疫",
+      "African Swine Fever Virus", "ASFV", "Classical Swine Fever Virus", "CSFV",
+      "Porcine Reproductive and Respiratory Syndrome Virus", "PRRSV", "Porcine Circovirus Type 2", "PCV2",
+      "Pseudorabies Virus", "PRV", "Porcine Epidemic Diarrhea Virus", "PEDV",
+      "Transmissible Gastroenteritis Virus", "TGEV", "Porcine Deltacoronavirus", "PDCoV",
+      "Swine Influenza Virus", "Lawsonia intracellularis", "Actinobacillus pleuropneumoniae",
+      "Glaesserella parasuis", "Streptococcus suis", "Mycoplasma hyopneumoniae",
+      "Avian Influenza Virus", "AIV", "Newcastle Disease Virus", "NDV",
+      "Infectious Bursal Disease Virus", "IBDV", "Avian Infectious Bronchitis Virus", "IBV",
+      "Fowl Adenovirus", "FAdV", "Mycoplasma gallisepticum", "Salmonella Pullorum",
+      "Duck Plague Virus", "Duck Hepatitis Virus", "DHV", "Duck Tembusu Virus", "DTMUV",
+      "Duck Circovirus", "DuCV", "Duck Reovirus", "Goose Parvovirus", "Muscovy Duck Parvovirus",
+      "Riemerella anatipestifer", "Duck Pasteurellosis", "Goose Paramyxovirus Disease",
+      "Waterfowl Avian Influenza", "Duck Coronavirus", "Bovine Viral Diarrhea Virus", "BVDV",
+      "Bovine Herpesvirus 1", "BoHV-1", "Mycoplasma bovis", "Brucella", "Mycobacterium bovis",
+      "Foot-and-Mouth Disease Virus", "FMDV",
+      "荧光定量PCR", "多重PCR", "超多重PCR", "数字PCR", "巢式PCR", "RT-LAMP", "RPA",
+      "等温扩增", "高通量测序", "宏基因组", "多靶标同步检测", "液相捕获探针",
+      "全基因组引物平铺设计", "基因突变检测", "SNP检测", "多重PCR引物设计",
+      "CRISPR/Cas12a", "DNAzyme", "信号放大策略", "适配体", "DNA折纸术",
+      "级联核酸酶反应", "DNA纳米技术", "POCT", "胶体金", "化学发光检测",
+      "试纸条", "侧向流检测", "NC膜", "样品垫", "结合垫", "吸收垫", "检测线", "质控线",
+      "双抗夹心", "竞争法", "现场检测", "可视化检测",
+      "Quantitative Real-time PCR", "Multiplex PCR", "Ultra-multiplex PCR", "Digital PCR", "Nested PCR",
+      "Isothermal Amplification", "High-throughput Sequencing", "Metagenomics",
+      "Multi-target Simultaneous Detection", "Liquid-phase Capture Probe", "Whole-genome Primer Tiling Design",
+      "Gene Mutation Detection", "SNP Detection", "Multiplex PCR Primer Design", "CRISPR", "Cas12a",
+      "Signal Amplification Strategy", "Aptamer", "DNA Origami", "Cascaded Nuclease Reaction",
+      "DNA Nanotechnology", "Point-of-Care Testing", "Colloidal Gold", "Chemiluminescence Detection",
+      "Immunochromatography", "Test Strip", "Lateral Flow Detection", "Nitrocellulose Membrane",
+      "Sample Pad", "Conjugate Pad", "Absorbent Pad", "Test Line", "Control Line",
+      "Sandwich Immunoassay", "Competitive Assay", "On-site Detection", "Visual Detection",
+      "核酸靶点挖掘", "靶基因", "保守序列", "引物设计", "探针设计", "TaqMan探针",
+      "MGB探针", "特异性验证", "熔解温度", "内参基因",
+      "Nucleic Acid Target Mining", "Target Gene", "Conserved Sequence", "Primer Design", "Probe Design",
+      "TaqMan Probe", "MGB Probe", "Specificity Verification", "Melting Temperature", "Reference Gene",
+      "合成肽抗原", "多表位抗原", "嵌合抗原", "B细胞表位", "T细胞表位", "线性表位", "构象表位",
+      "单克隆抗体", "多克隆抗体", "纳米抗体", "噬菌体展示", "配对抗体", "捕获抗体",
+      "检测抗体", "抗体亲和力", "交叉反应", "HRP标记", "胶体金标记", "Protein A/G纯化",
+      "Synthetic Peptide Antigen", "Multi-epitope Antigen", "Chimeric Antigen", "B-cell Epitope",
+      "T-cell Epitope", "Linear Epitope", "Conformational Epitope", "Monoclonal Antibody",
+      "Polyclonal Antibody", "Nanobody", "Phage Display", "Antibody Pair", "Capture Antibody",
+      "Detection Antibody", "Antibody Affinity", "Cross-reactivity", "HRP-labeled", "Colloidal Gold-labeled",
+      "免疫信息学", "计算抗原设计", "AI驱动抗原设计", "理性抗原设计", "反向疫苗学",
+      "结构疫苗学", "表位预测", "构象表位预测", "AI表位挖掘", "多表位抗原AI设计",
+      "蛋白结构预测", "同源建模", "免疫原性评分", "计算机辅助疫苗设计", "AI优化抗原",
+      "Immunoinformatics", "Computational Antigen Design", "AI-driven Antigen Design",
+      "Rational Antigen Design", "Reverse Vaccinology", "Structural Vaccinology", "Epitope Prediction",
+      "Conformational Epitope Prediction", "AI-based Epitope Mining", "AI-based Multi-epitope Antigen Design",
+      "Protein Structure Prediction", "Homology Modeling", "Immunogenicity Scoring",
+      "Computer-aided Vaccine Design", "AI-optimized Antigen",
+      "样本前处理", "核酸提取", "磁珠法", "Sample Pretreatment", "Nucleic Acid Extraction", "Magnetic Bead Method",
+      "黄曲霉毒素B1", "黄曲霉毒素M1", "玉米赤霉烯酮", "呕吐毒素", "伏马毒素",
+      "赭曲霉毒素A", "T-2毒素", "金黄色葡萄球菌肠毒素", "志贺毒素",
+      "产气荚膜梭菌毒素", "肉毒毒素", "磺胺类", "喹诺酮类", "四环素类", "氯霉素",
+      "β-内酰胺类", "氨基糖苷类", "大环内酯类", "硝基呋喃代谢物", "克伦特罗",
+      "莱克多巴胺", "沙丁胺醇", "阿维菌素", "伊维菌素",
+      "Aflatoxin B1", "Aflatoxin M1", "Zearalenone", "Deoxynivalenol", "Vomitoxin",
+      "Fumonisin", "Ochratoxin A", "T-2 Toxin", "Staphylococcal Enterotoxin", "Shiga Toxin",
+      "Clostridium perfringens Toxin", "Botulinum Toxin", "Sulfonamides", "Quinolones",
+      "Tetracyclines", "Chloramphenicol", "β-Lactams", "Aminoglycosides", "Macrolides",
+      "Nitrofuran Metabolites", "Clenbuterol", "Ractopamine", "Salbutamol", "Abamectin", "Ivermectin"
+    ],
+    "broad_positive": [
+      "PCR", "蛋白表达", "protein expression", "抗原", "antigen", "抗体", "antibody",
+      "载体", "vector", "快速检测", "rapid detection", "分子对接", "molecular docking"
+    ],
+    "required_groups": [
+      ["antigen", "antibody", "immun", "serolog", "抗原", "抗体", "免疫", "血清学"],
+      ["detect", "diagnos", "assay", "sensor", "elisa", "lateral flow", "检测", "诊断", "测定", "传感", "层析"]
+    ],
+    "negative": [
+      "geological", "mineral analysis", "petrochemical", "cosmetic ingredient",
+      "plant disease", "therapeutic antibody", "antibody drug",
+      "antibody-drug conjugate", "cancer antibody therapy", "石油化工", "地质矿物",
+      "化妆品成分", "植物病害", "治疗性抗体", "抗体药物",
+      "抗体偶联药物", "肿瘤抗体治疗"
+    ],
+    "conditional_negative": [
+      "air pollution", "soil pollution", "water pollution", "environmental pollutant",
+      "土壤污染", "大气污染", "水体污染", "环境污染物"
+    ],
+    "conditional_override": [
+      "antigen detection", "antibody detection", "immunoassay", "immunodiagn",
+      "serological diagn", "serodiagn", "serological assay", "antibody assay", "antigen assay",
+      "enzyme-linked immunosorbent", "elisa", "lateral flow immun", "immunochromatograph",
+      "immunosensor", "antibody-based detection", "抗原检测", "抗体检测", "免疫检测",
+      "免疫诊断", "血清学诊断", "酶联免疫", "免疫层析", "免疫传感"
+    ],
+    "human_context": [
+      "human", "patient", "patients", "clinical", "cancer", "tumor", "carcinoma",
+      "人类", "患者", "临床", "癌症", "肿瘤", "癌"
+    ],
+    "human_detection": [
+      "detection method", "detection assay", "diagnostic method", "diagnostic assay",
+      "screening method", "surveillance method", "pcr", "qpcr", "rt-pcr",
+      "western blot", "immunofluorescence", "immunohistochemistry", "neutralization",
+      "检测方法", "检测试验", "诊断方法", "诊断试验", "筛查方法", "监测方法",
+      "聚合酶链式反应", "核酸扩增", "蛋白质印迹", "免疫荧光", "免疫组化",
+      "免疫组织化学", "中和试验"
+    ],
+    "review": [
+      "chromatography", "mass spectrometry", "色谱", "质谱"
+    ]
+  },
+  "vaccine_vector": {
+    "strong_positive": [
+      "vaccine vector", "vectored vaccine", "viral vector vaccine", "viral-vectored vaccine",
+      "viral vector based vaccine", "vector based vaccine", "recombinant vector vaccine",
+      "bacterial vector vaccine", "bacterial vector based vaccine", "vaccine delivery vector",
+      "vaccine delivery system", "nanoparticle vaccine", "nanovaccine", "dna vaccine delivery",
+      "rna vaccine delivery", "adenovirus-vectored", "adenoviral vector vaccine",
+      "poxvirus vector vaccine", "gene therapy vector", "cancer gene therapy", "expression vector",
+      "protein expression vector", "recombinant protein expression", "heterologous expression",
+      "plasmid construction", "recombinant protein production", "recombinant protein preparation",
+      "protein purification", "vaccine antigen", "antigen design", "immunogen design",
+      "epitope design", "immunogenicity", "protein design", "expression system", "protein expression",
+      "recombinant protein", "recombinant plasmid", "expression plasmid", "plasmid vector",
+      "vector construction", "cloning vector", "gene therapy", "gene delivery", "aav vector",
+      "lentiviral vector", "recombinant antigen", "antigen expression", "subunit vaccine",
+      "adjuvant", "vaccine adjuvant", "nanomaterial", "nanomaterials", "nanoparticle",
+      "liposome", "plga", "chitosan", "virus-like particle", "virus like particle",
+      "outer membrane vesicle", "omv", "exosome", "electroporation", "human vaccine",
+      "novel vaccine", "vaccine process", "vaccine manufacturing", "vaccine production",
+      "vaccine technology", "cancer vaccine", "therapeutic vaccine", "attenuated vaccine",
+      "疫苗载体", "载体疫苗", "病毒载体疫苗", "细菌载体疫苗", "疫苗递送", "纳米疫苗",
+      "核酸疫苗递送", "基因治疗载体", "癌症基因治疗", "表达载体", "蛋白表达载体",
+      "重组蛋白表达", "异源表达", "质粒构建", "重组蛋白制备", "重组蛋白生产",
+      "蛋白纯化", "疫苗抗原", "抗原设计", "免疫原设计", "表位设计", "免疫原性",
+      "蛋白质设计", "蛋白设计", "表达系统", "蛋白表达", "重组蛋白", "重组质粒",
+      "表达质粒", "质粒载体", "载体构建", "克隆载体", "基因治疗", "基因递送",
+      "腺相关病毒载体", "慢病毒载体", "重组抗原", "抗原表达", "亚单位疫苗",
+      "佐剂", "疫苗佐剂", "纳米材料", "纳米颗粒", "脂质体", "壳聚糖", "病毒样颗粒",
+      "外膜囊泡", "外泌体", "电穿孔", "人用疫苗", "新型疫苗", "疫苗工艺",
+      "疫苗生产", "疫苗制造", "疫苗技术", "癌症疫苗", "治疗性疫苗", "减毒疫苗"
+    ],
+    "document_positive": [
+      "蛋白表达系统", "原核表达", "真核表达", "哺乳动物表达", "CHO细胞表达",
+      "大肠杆菌表达", "酵母表达", "昆虫细胞表达", "杆状病毒表达",
+      "protein expression system", "prokaryotic expression", "eukaryotic expression",
+      "mammalian expression", "CHO cell expression", "E. coli expression",
+      "yeast expression", "insect cell expression", "baculovirus expression"
+    ],
+    "broad_positive": [
+      "蛋白表达", "protein expression", "抗原", "antigen", "抗体", "antibody",
+      "载体", "vector", "重组", "recombinant"
+    ],
+    "required_groups": [
+      ["vaccine", "vaccination", "immunization", "疫苗", "免疫接种"],
+      ["vector", "delivery", "adenovirus", "poxvirus", "bacterial carrier", "nanoparticle", "liposome", "lipid nanoparticle", "载体", "递送", "腺病毒", "痘病毒", "细菌载体", "纳米颗粒", "脂质体"]
+    ],
+    "negative": [
+      "enzyme engineering", "metabolic engineering", "cell factory",
+      "plant disease", "plant pathology", "plant molecular biology", "plant biotechnology",
+      "agricultural plant research", "crop research", "酶工程", "代谢工程", "细胞工厂",
+      "植物病害", "植物疾病", "植物病理", "植物分子生物学", "植物生物技术",
+      "农业植物研究", "作物研究"
+    ],
+    "conditional_negative": [
+      "geological", "mineral analysis", "petrochemical", "cosmetic ingredient",
+      "石油化工", "地质矿物", "化妆品成分"
+    ],
+    "conditional_override": [
+      "adjuvant", "nanomaterial", "nanomaterials", "nanoparticle", "liposome", "plga",
+      "chitosan", "佐剂", "纳米材料", "纳米颗粒", "脂质体", "壳聚糖"
+    ],
+    "human_context": [],
+    "human_detection": [],
+    "review": []
+  }
+}

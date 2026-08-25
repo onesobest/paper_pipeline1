@@ -2,10 +2,20 @@ import io
 import unittest
 import zipfile
 
-from paper_web.doi_parser import DoiParseError, parse_dois_from_upload
+from paper_web.doi_parser import DoiParseError, parse_dois_from_upload, parse_papers_from_upload
 
 
 class DoiParserTest(unittest.TestCase):
+    def test_preserves_structured_source_metadata(self):
+        content = (
+            "source_record_id,source_title,source_abstract,doi\n"
+            "WOS:1,An ELISA study,Antibody detection,10.1000/test.1\n"
+        ).encode("utf-8")
+        papers = parse_papers_from_upload("papers.csv", content)
+        self.assertEqual(papers[0]["source_record_id"], "WOS:1")
+        self.assertEqual(papers[0]["source_title"], "An ELISA study")
+        self.assertEqual(papers[0]["source_abstract"], "Antibody detection")
+
     def test_parse_csv_deduplicates_and_normalizes_doi(self):
         content = (
             "title,doi\n"

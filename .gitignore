@@ -2,13 +2,19 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
+.venv_paperline/
 .idea/
 .env
 node_modules/
 frontend/node_modules/
-data/
+# Keep the data directory layout, but never commit its generated content.
+data/**
+!data/**/
+!data/**/.gitkeep
 logs/
-pdfs/
+outputs/
+/pdfs/
+*.tar.gz
 doi_status.db
 doi_status.db-*
 .codex

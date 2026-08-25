@@ -12,7 +12,7 @@ function Test-Python($Path) {
     return $false
   }
   try {
-    & $Path -c "import sys; print(sys.version)" *> $null
+    & $Path -c "import sys, pypdf; print(sys.version); print(pypdf.__version__)" *> $null
     return $LASTEXITCODE -eq 0
   } catch {
     return $false
@@ -24,6 +24,7 @@ function Resolve-Python {
   if ($env:PAPER_PIPELINE_PYTHON) {
     $candidates += $env:PAPER_PIPELINE_PYTHON
   }
+  $candidates += Join-Path $Workspace ".venv_paperline\Scripts\python.exe"
   $candidates += Join-Path $Workspace ".venv\Scripts\python.exe"
 
   $systemPython = Get-Command python.exe -ErrorAction SilentlyContinue
@@ -40,19 +41,16 @@ function Resolve-Python {
     }
   }
 
-  throw "No usable Python was found. Install Python 3, recreate .venv, or set PAPER_PIPELINE_PYTHON."
+  throw "No Python environment with pypdf was found. Use .venv_paperline, install requirements.txt, or set PAPER_PIPELINE_PYTHON."
 }
 
 $Python = Resolve-Python
-$VenvSitePackages = Join-Path $Workspace ".venv\Lib\site-packages"
-if (Test-Path $VenvSitePackages) {
-  if ($env:PYTHONPATH) {
-    $env:PYTHONPATH = "$VenvSitePackages;$env:PYTHONPATH"
-  } else {
-    $env:PYTHONPATH = $VenvSitePackages
-  }
-}
 Set-Location $Workspace
+
+& $Python -c "import sys, pypdf; print('Python:', sys.executable); print('pypdf:', pypdf.__version__)"
+if ($LASTEXITCODE -ne 0) {
+  throw "The selected Python environment cannot import pypdf."
+}
 
 if ($Test) {
   & $Python -B -m unittest discover -s tests

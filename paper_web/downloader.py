@@ -27,22 +27,19 @@ except Exception:  # pragma: no cover - optional runtime dependency
     pymupdf = None
 
 
-DEFAULT_WORKERS = int(os.environ.get("PAPER_PIPELINE_WORKERS", "8"))
+DEFAULT_WORKERS = int(os.environ.get("PAPER_PIPELINE_WORKERS", "16"))
 DOWNLOAD_TIMEOUT = int(os.environ.get("PAPER_PIPELINE_DOWNLOAD_TIMEOUT", "60"))
 DIRECT_GET_ATTEMPTS = int(os.environ.get("PAPER_PIPELINE_DIRECT_GET_ATTEMPTS", "2"))
 MAX_SCIHUB_URLS = int(os.environ.get("PAPER_PIPELINE_MAX_SCIHUB_URLS", "0"))
-SCIHUB_MIRROR_LIMIT = int(os.environ.get("PAPER_PIPELINE_SCIHUB_MIRROR_LIMIT", "5"))
+SCIHUB_MIRROR_LIMIT = int(os.environ.get("PAPER_PIPELINE_SCIHUB_MIRROR_LIMIT", "0"))
 SCIHUB_RETRY_BACKOFF = float(os.environ.get("PAPER_PIPELINE_SCIHUB_RETRY_BACKOFF", "2"))
 SCIHUB_SWITCH_MIN_ATTEMPTS = int(os.environ.get("PAPER_PIPELINE_SCIHUB_SWITCH_MIN_ATTEMPTS", "3"))
 MIN_VALID_PDF_PAGES = int(os.environ.get("PAPER_PIPELINE_MIN_VALID_PDF_PAGES", "3"))
 OPENALEX_TIMEOUT = int(os.environ.get("PAPER_PIPELINE_OPENALEX_TIMEOUT", "20"))
-OPENALEX_WORKERS = int(os.environ.get("PAPER_PIPELINE_OPENALEX_WORKERS", "4"))
-HTTP_RETRIES = int(os.environ.get("PAPER_PIPELINE_HTTP_RETRIES", "3"))
-HTTP_BACKOFF_SECONDS = float(os.environ.get("PAPER_PIPELINE_HTTP_BACKOFF_SECONDS", "2"))
+OPENALEX_WORKERS = int(os.environ.get("PAPER_PIPELINE_OPENALEX_WORKERS", "16"))
 LIBRARY_TIMEOUT = int(os.environ.get("PAPER_PIPELINE_LIBRARY_TIMEOUT", "45"))
 LIBRARY_WORKERS = int(os.environ.get("PAPER_PIPELINE_LIBRARY_WORKERS", "1"))
-CONTACT_EMAIL = os.environ.get("PAPER_PIPELINE_CONTACT_EMAIL", "paper.pipeline@example.com")
-SEMANTIC_SCHOLAR_API_KEY = os.environ.get("SEMANTIC_SCHOLAR_API_KEY", "").strip()
+CONTACT_EMAIL = os.environ.get("PAPER_PIPELINE_CONTACT_EMAIL", "paper-pipeline@example.local")
 PLAYWRIGHT_HEADLESS = os.environ.get("PAPER_PIPELINE_PLAYWRIGHT_HEADLESS", "1").lower() not in {
     "0",
     "false",
@@ -190,6 +187,7 @@ class DownloadResult:
     status: str
     pdf_path: Optional[Path] = None
     error: str = ""
+    source: str = ""
 
 
 def doi_to_pdf_name(doi: str, sequence: int | None = None) -> str:
@@ -224,6 +222,7 @@ def download_many(
     on_done,
     max_workers: Optional[int] = DEFAULT_WORKERS,
     download_func=None,
+    should_stop=None,
 ) -> None:
     items = list(items)
     if not items:
@@ -243,6 +242,8 @@ def download_many(
         futures = set()
 
         for _ in range(worker_count):
+            if should_stop and should_stop():
+                break
             try:
                 index, item = next(item_iter)
             except StopIteration:
@@ -260,6 +261,8 @@ def download_many(
                     future.result()
                 except Exception as exc:
                     print(f"Download worker failed without stopping queue: {exc}", flush=True)
+                if should_stop and should_stop():
+                    continue
                 try:
                     index, item = next(item_iter)
                 except StopIteration:
@@ -428,7 +431,7 @@ def download_via_direct_get(doi: str, output_path: Path, scihub_url: str) -> Dow
     attempts = max(1, DIRECT_GET_ATTEMPTS)
     for attempt_index in range(attempts):
         try:
-            html_bytes, final_url, content_type = _fetch_url(target_url, timeout=DOWNLOAD_TIMEOUT, retries=1)
+            html_bytes, final_url, content_type = _fetch_url(target_url, timeout=DOWNLOAD_TIMEOUT)
         except Exception as exc:
             last_error = f"{scihub_url} GET DOI 页面失败：{exc}"
             if not _is_retryable_request_error(exc) or attempt_index >= attempts - 1:
@@ -450,7 +453,7 @@ def download_via_direct_get(doi: str, output_path: Path, scihub_url: str) -> Dow
             break
 
         try:
-            pdf_bytes, _, pdf_content_type = _fetch_url(pdf_url, referer=final_url, timeout=DOWNLOAD_TIMEOUT, retries=1)
+            pdf_bytes, _, pdf_content_type = _fetch_url(pdf_url, referer=final_url, timeout=DOWNLOAD_TIMEOUT)
         except Exception as exc:
             last_error = f"{scihub_url} PDF 链接下载失败：{exc}"
             if not _is_retryable_request_error(exc) or attempt_index >= attempts - 1:
@@ -471,7 +474,7 @@ def download_via_direct_get(doi: str, output_path: Path, scihub_url: str) -> Dow
     return DownloadResult(status="failed", error=last_error or f"{scihub_url} GET 页面未找到 PDF 链接")
 
 
-def download_via_openalex(doi: str, output_path: Path) -> DownloadResult:
+def _download_via_openalex_legacy(doi: str, output_path: Path) -> DownloadResult:
     candidates = []
     errors = []
 
@@ -520,17 +523,201 @@ def download_via_openalex(doi: str, output_path: Path) -> DownloadResult:
     for candidate in _prioritize_pdf_candidates(candidates):
         result = download_via_candidate_url(candidate, output_path)
         if result.status == "success":
+            result.source = "OpenAlex/OA legacy"
             return result
         if result.error:
             errors.append(result.error)
     return DownloadResult(status="failed", error=_join_errors(errors) or "OA PDF 下载失败")
 
 
+def download_via_openalex(doi: str, output_path: Path) -> DownloadResult:
+    """Run the non-Sci-Hub fallbacks in a strict, stop-on-success order."""
+    errors: List[str] = []
+
+    # 1. OpenAlex
+    try:
+        work = _get_openalex_work(doi)
+    except Exception as exc:
+        work = None
+        errors.append(f"OpenAlex query failed: {exc}")
+    if work:
+        result = _download_candidates("OpenAlex", _openalex_pdf_candidates(work), output_path, errors)
+        if result:
+            return result
+    else:
+        errors.append("OpenAlex did not find this DOI")
+
+    # 2. PubMed Central (PMC)
+    pmc_result = download_via_pmc(doi, output_path)
+    if pmc_result.status == "success":
+        return pmc_result
+    if pmc_result.error:
+        errors.append(pmc_result.error)
+
+    # 3. Europe PMC
+    europe_pmc_result = download_via_europe_pmc(doi, output_path)
+    if europe_pmc_result.status == "success":
+        europe_pmc_result.source = "Europe PMC"
+        return europe_pmc_result
+    if europe_pmc_result.error:
+        errors.append(europe_pmc_result.error)
+
+    # 4-6. Crossref, Semantic Scholar and DOAJ
+    for source_name, fetcher in (
+        ("Crossref", _crossref_pdf_candidates),
+        ("Semantic Scholar", _semantic_scholar_pdf_candidates),
+        ("DOAJ", _doaj_pdf_candidates),
+    ):
+        try:
+            candidates = fetcher(doi)
+        except Exception as exc:
+            errors.append(f"{source_name} query failed: {exc}")
+            continue
+        result = _download_candidates(source_name, candidates, output_path, errors)
+        if result:
+            return result
+
+    # 7. DOI official resolver, then deterministic publisher addresses.
+    result = _download_candidates(
+        "DOI official page",
+        [_doi_url(doi)],
+        output_path,
+        errors,
+    )
+    if result:
+        return result
+    result = _download_candidates(
+        "publisher address",
+        _direct_publisher_candidates(doi),
+        output_path,
+        errors,
+    )
+    if result:
+        return result
+
+    return DownloadResult(
+        status="failed",
+        error=_join_errors(errors) or "All configured sources failed to provide a valid PDF",
+    )
+
+
+def download_via_identity_repair(doi: str, output_path: Path) -> DownloadResult:
+    """Download a replacement for an identity-mismatch PDF without Sci-Hub.
+
+    The source order deliberately favours curated/official sources.  The caller
+    must still verify that the resulting PDF belongs to ``doi`` before it is
+    allowed back into the formal library.
+    """
+    errors: List[str] = []
+
+    # Open repositories and official metadata sources are more appropriate for
+    # repairing a wrong-document response than repeating the original mirror.
+    for downloader in (download_via_pmc, download_via_europe_pmc):
+        result = downloader(doi, output_path)
+        if result.status == "success":
+            return result
+        if result.error:
+            errors.append(result.error)
+
+    for source_name, fetcher in (
+        ("Crossref", _crossref_pdf_candidates),
+        ("DOI official page", lambda value: [_doi_url(value)]),
+        ("publisher address", _direct_publisher_candidates),
+    ):
+        try:
+            candidates = fetcher(doi)
+        except Exception as exc:
+            errors.append(f"{source_name} query failed: {exc}")
+            continue
+        result = _download_candidates(source_name, candidates, output_path, errors)
+        if result:
+            return result
+
+    # Retain the remaining OA index sources as a final fallback.  Sci-Hub is
+    # intentionally excluded so the same wrong source is not retried.
+    try:
+        work = _get_openalex_work(doi)
+    except Exception as exc:
+        work = None
+        errors.append(f"OpenAlex query failed: {exc}")
+    if work:
+        result = _download_candidates("OpenAlex", _openalex_pdf_candidates(work), output_path, errors)
+        if result:
+            return result
+    else:
+        errors.append("OpenAlex did not find this DOI")
+
+    for source_name, fetcher in (
+        ("Semantic Scholar", _semantic_scholar_pdf_candidates),
+        ("DOAJ", _doaj_pdf_candidates),
+    ):
+        try:
+            candidates = fetcher(doi)
+        except Exception as exc:
+            errors.append(f"{source_name} query failed: {exc}")
+            continue
+        result = _download_candidates(source_name, candidates, output_path, errors)
+        if result:
+            return result
+
+    return DownloadResult(
+        status="failed",
+        error=_join_errors(errors) or "No verified replacement source returned a valid PDF",
+    )
+
+
+def _download_candidates(
+    source_name: str,
+    candidates: Iterable[str],
+    output_path: Path,
+    errors: List[str],
+) -> Optional[DownloadResult]:
+    urls = _prioritize_pdf_candidates(candidates)
+    if not urls:
+        errors.append(f"{source_name} returned no usable URL")
+        return None
+    for candidate in urls:
+        result = download_via_candidate_url(candidate, output_path)
+        if result.status == "success":
+            result.source = source_name
+            return result
+        errors.append(f"{source_name}: {result.error or 'download failed'}")
+    return None
+
+
+def download_via_pmc(doi: str, output_path: Path) -> DownloadResult:
+    try:
+        response = requests.get(
+            "https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0/",
+            params={"ids": doi, "format": "json"},
+            headers={"User-Agent": f"PaperPipeline/0.1 (mailto:{CONTACT_EMAIL})"},
+            timeout=OPENALEX_TIMEOUT,
+        )
+        response.raise_for_status()
+        records = response.json().get("records") or []
+    except Exception as exc:
+        return DownloadResult(status="failed", error=f"PMC query failed: {exc}")
+
+    pmcids = [str(record.get("pmcid") or "") for record in records]
+    pmcids = [pmcid for pmcid in pmcids if pmcid.upper().startswith("PMC")]
+    if not pmcids:
+        return DownloadResult(status="failed", error="PMC did not find this DOI")
+    errors: List[str] = []
+    for pmcid in pmcids:
+        result = download_via_pmc_oa(pmcid, output_path)
+        if result.status == "success":
+            result.source = "PMC"
+            return result
+        if result.error:
+            errors.append(result.error)
+    return DownloadResult(status="failed", error=_join_errors(errors) or "PMC returned no usable PDF")
+
+
 def _get_openalex_work(doi: str) -> Optional[Dict]:
     normalized = _doi_url(doi)
-    headers = _service_headers()
+    headers = {"User-Agent": f"PaperPipeline/0.1 (mailto:{CONTACT_EMAIL})"}
     for value in (normalized, doi):
-        response = _request_with_retry(
+        response = requests.get(
             "https://api.openalex.org/works",
             params={"filter": f"doi:{value}", "per-page": "1"},
             headers=headers,
@@ -544,10 +731,10 @@ def _get_openalex_work(doi: str) -> Optional[Dict]:
 
 
 def _unpaywall_pdf_candidates(doi: str) -> List[str]:
-    response = _request_with_retry(
+    response = requests.get(
         f"https://api.unpaywall.org/v2/{urllib.parse.quote(doi, safe='')}",
         params={"email": CONTACT_EMAIL},
-        headers=_service_headers(),
+        headers={"User-Agent": f"PaperPipeline/0.1 (mailto:{CONTACT_EMAIL})"},
         timeout=OPENALEX_TIMEOUT,
     )
     response.raise_for_status()
@@ -564,9 +751,9 @@ def _unpaywall_pdf_candidates(doi: str) -> List[str]:
 
 
 def _crossref_pdf_candidates(doi: str) -> List[str]:
-    response = _request_with_retry(
+    response = requests.get(
         f"https://api.crossref.org/works/{urllib.parse.quote(doi, safe='')}",
-        headers=_service_headers(),
+        headers={"User-Agent": f"PaperPipeline/0.1 (mailto:{CONTACT_EMAIL})"},
         timeout=OPENALEX_TIMEOUT,
     )
     response.raise_for_status()
@@ -583,13 +770,10 @@ def _crossref_pdf_candidates(doi: str) -> List[str]:
 
 
 def _semantic_scholar_pdf_candidates(doi: str) -> List[str]:
-    headers = _service_headers()
-    if SEMANTIC_SCHOLAR_API_KEY:
-        headers["x-api-key"] = SEMANTIC_SCHOLAR_API_KEY
-    response = _request_with_retry(
+    response = requests.get(
         f"https://api.semanticscholar.org/graph/v1/paper/DOI:{urllib.parse.quote(doi, safe='')}",
         params={"fields": "openAccessPdf,url,title"},
-        headers=headers,
+        headers={"User-Agent": f"PaperPipeline/0.1 (mailto:{CONTACT_EMAIL})"},
         timeout=OPENALEX_TIMEOUT,
     )
     if response.status_code == 404:
@@ -605,12 +789,61 @@ def _semantic_scholar_pdf_candidates(doi: str) -> List[str]:
     return candidates
 
 
+def _doaj_pdf_candidates(doi: str) -> List[str]:
+    response = requests.get(
+        f"https://doaj.org/api/search/articles/doi:{urllib.parse.quote(doi, safe='')}",
+        headers={"User-Agent": f"PaperPipeline/0.1 (mailto:{CONTACT_EMAIL})"},
+        timeout=OPENALEX_TIMEOUT,
+    )
+    response.raise_for_status()
+    candidates: List[str] = []
+    for record in (response.json().get("results") or [])[:5]:
+        bibjson = record.get("bibjson") or {}
+        for link in bibjson.get("link") or []:
+            url = str(link.get("url") or "").strip()
+            link_type = str(link.get("type") or "").lower()
+            if url and ("fulltext" in link_type or "pdf" in link_type or _looks_like_pdf_link(url)):
+                candidates.append(url)
+    return _dedupe_urls(candidates)
+
+
+def _direct_publisher_candidates(doi: str) -> List[str]:
+    clean_doi = _clean_doi(doi)
+    lower = clean_doi.lower()
+    quoted = urllib.parse.quote(clean_doi, safe="/")
+    suffix = clean_doi.split("/")[-1]
+    candidates: List[str] = []
+    if lower.startswith(("10.1186/", "10.1007/")):
+        candidates.append(f"https://link.springer.com/content/pdf/{quoted}.pdf")
+    if lower.startswith("10.3389/"):
+        candidates.append(f"https://www.frontiersin.org/articles/{quoted}/pdf")
+    if lower.startswith("10.3390/"):
+        candidates.append(f"https://www.mdpi.com/{quoted}/pdf")
+    if lower.startswith("10.1371/"):
+        candidates.append(f"https://journals.plos.org/plosone/article/file?id={clean_doi}&type=printable")
+    if lower.startswith("10.1038/"):
+        candidates.append(f"https://www.nature.com/articles/{suffix}.pdf")
+    if lower.startswith("10.1111/"):
+        candidates.append(f"https://onlinelibrary.wiley.com/doi/pdfdirect/{quoted}")
+    if lower.startswith("10.1080/"):
+        candidates.append(f"https://www.tandfonline.com/doi/pdf/{quoted}")
+    if lower.startswith("10.1093/"):
+        candidates.append(f"https://academic.oup.com/article-pdf/doi/{quoted}")
+    if lower.startswith("10.1098/"):
+        candidates.append(f"https://royalsocietypublishing.org/doi/pdf/{quoted}")
+    if lower.startswith("10.7554/"):
+        candidates.append(f"https://elifesciences.org/articles/{clean_doi.split('.')[-1]}.pdf")
+    if lower.startswith("10.7717/"):
+        candidates.append(f"https://peerj.com/articles/{clean_doi.split('.')[-1]}.pdf")
+    return _dedupe_urls(candidates)
+
+
 def download_via_europe_pmc(doi: str, output_path: Path) -> DownloadResult:
     try:
-        response = _request_with_retry(
+        response = requests.get(
             "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
             params={"query": f'DOI:"{doi}"', "format": "json", "pageSize": "1", "resultType": "core"},
-            headers=_service_headers(),
+            headers={"User-Agent": f"PaperPipeline/0.1 (mailto:{CONTACT_EMAIL})"},
             timeout=OPENALEX_TIMEOUT,
         )
         response.raise_for_status()
@@ -641,10 +874,10 @@ def download_via_europe_pmc(doi: str, output_path: Path) -> DownloadResult:
 
 def download_via_pmc_oa(pmcid: str, output_path: Path) -> DownloadResult:
     try:
-        response = _request_with_retry(
+        response = requests.get(
             "https://www.ncbi.nlm.nih.gov/pmc/utils/oa/oa.fcgi",
             params={"id": pmcid},
-            headers=_service_headers(),
+            headers={"User-Agent": "PaperPipeline/0.1"},
             timeout=OPENALEX_TIMEOUT,
         )
         response.raise_for_status()
@@ -1057,78 +1290,7 @@ def _looks_like_pdf_link(url: str) -> bool:
     return any(marker in lower for marker in markers)
 
 
-def _service_headers() -> Dict[str, str]:
-    return {"User-Agent": f"PaperPipeline/0.1 (mailto:{CONTACT_EMAIL})"}
-
-
-def _request_with_retry(
-    url: str,
-    params: Optional[Dict] = None,
-    headers: Optional[Dict[str, str]] = None,
-    timeout: int = OPENALEX_TIMEOUT,
-    allow_redirects: bool = True,
-    retries: Optional[int] = None,
-) -> requests.Response:
-    attempts = max(1, HTTP_RETRIES if retries is None else retries)
-    last_error = None
-    for attempt_index in range(attempts):
-        try:
-            response = requests.get(
-                url,
-                params=params,
-                headers=headers,
-                timeout=timeout,
-                allow_redirects=allow_redirects,
-            )
-            if not _is_retryable_status(response.status_code) or attempt_index >= attempts - 1:
-                return response
-            time.sleep(_retry_delay(response, attempt_index))
-        except Exception as exc:
-            last_error = exc
-            if not _is_retryable_request_error(exc) or attempt_index >= attempts - 1:
-                raise
-            time.sleep(HTTP_BACKOFF_SECONDS * (2**attempt_index))
-    if last_error:
-        raise last_error
-    raise RuntimeError(f"GET {url} failed without response")
-
-
-def _retry_delay(response: requests.Response, attempt_index: int) -> float:
-    retry_after = response.headers.get("Retry-After")
-    if retry_after:
-        try:
-            return max(0.0, float(retry_after))
-        except ValueError:
-            pass
-    return HTTP_BACKOFF_SECONDS * (2**attempt_index)
-
-
-def _is_retryable_status(status_code: int) -> bool:
-    return status_code in {429, 500, 502, 503, 504}
-
-
-def _is_retryable_request_error(exc: Exception) -> bool:
-    if isinstance(exc, requests.HTTPError):
-        response = exc.response
-        return bool(response is not None and _is_retryable_status(response.status_code))
-    return isinstance(
-        exc,
-        (
-            requests.Timeout,
-            requests.ConnectionError,
-            requests.exceptions.SSLError,
-            urllib.error.URLError,
-            TimeoutError,
-        ),
-    )
-
-
-def _fetch_url(
-    url: str,
-    referer: Optional[str] = None,
-    timeout: int = DOWNLOAD_TIMEOUT,
-    retries: Optional[int] = None,
-):
+def _fetch_url(url: str, referer: Optional[str] = None, timeout: int = DOWNLOAD_TIMEOUT):
     if url.startswith("ftp://"):
         content = _fetch_binary_url(url, timeout=timeout)
         return content, url, "application/octet-stream"
@@ -1137,7 +1299,7 @@ def _fetch_url(
     }
     if referer:
         headers["Referer"] = referer
-    response = _request_with_retry(url, headers=headers, timeout=timeout, allow_redirects=True, retries=retries)
+    response = requests.get(url, headers=headers, timeout=timeout, allow_redirects=True)
     response.raise_for_status()
     return response.content, response.url, response.headers.get("Content-Type", "")
 
@@ -1146,7 +1308,7 @@ def _fetch_binary_url(url: str, timeout: int = DOWNLOAD_TIMEOUT) -> bytes:
     if url.startswith("ftp://"):
         with urllib.request.urlopen(url, timeout=timeout) as response:
             return response.read()
-    response = _request_with_retry(
+    response = requests.get(
         url,
         headers={"User-Agent": "Mozilla/5.0", "Accept": "application/pdf,application/gzip,*/*"},
         timeout=timeout,

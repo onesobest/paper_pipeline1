@@ -28,13 +28,15 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY paper_web ./paper_web
 COPY web_app.py ./
+COPY generate_paper_metadata.py ./
 COPY validate_pdfs.py ./
 COPY manage_library_profile.py ./
 COPY try_library_channel.py ./
 COPY stp2_down_ipidea_multi.py ./
 COPY --from=frontend-build /app/paper_web/static ./paper_web/static
 
-RUN mkdir -p /app/data/uploads /app/data/pdfs /app/data/exports /app/data/failure_details
+RUN mkdir -p /app/data/uploads /app/data/pdfs /app/data/paper_metadata /app/data/exports \
+    /app/data/failure_details /app/data/audit_reports /app/data/quarantine /app/data/staging
 
 EXPOSE 8012
 
