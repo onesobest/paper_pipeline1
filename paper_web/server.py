@@ -36,6 +36,7 @@ from .text_safety import sanitize_unicode
 from .audit import CheckManager, LibraryAuditRunner, QuarantineManager
 from .identity_repair import IdentityRepairRunner
 from .identity_reverify import IdentityReverifyRunner
+from .problem_metadata import ProblemMetadataExportRunner
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -47,6 +48,7 @@ PDF_DIR = DATA_DIR / "pdfs"
 PAPER_METADATA_DIR = DATA_DIR / "paper_metadata"
 AUDIT_METADATA_DIR = DATA_DIR / "audit_metadata"
 EXPORT_DIR = DATA_DIR / "exports"
+PROBLEM_METADATA_EXPORT_DIR = EXPORT_DIR / "problem_metadata"
 FAILURE_REPORT_DIR = DATA_DIR / "failure_details"
 FAILURE_CSV_DIR = DATA_DIR / "failure_csv"
 QUARANTINE_DIR = DATA_DIR / "quarantine"
@@ -101,6 +103,16 @@ identity_reverify_runner = IdentityReverifyRunner(
     PAPER_METADATA_DIR,
     on_confirmed_mismatch=identity_repair_runner.enqueue,
 )
+problem_metadata_runner = ProblemMetadataExportRunner(store, DATA_DIR, PROBLEM_METADATA_EXPORT_DIR)
+
+# A full historical audit must include PDFs moved by an earlier rule version.
+# These roots are also allowed as safe sources when reclassification moves a
+# PDF between the formal library, review area, and the two isolation areas.
+for _historical_pdf_root in (CHECK_DIR, QUARANTINE_DIR, IDENTITY_MISMATCH_DIR):
+    audit_runner.register_pdf_root(_historical_pdf_root)
+    audit_runner.register_issue_pdf_root(_historical_pdf_root)
+    quarantine_manager.register_pdf_root(_historical_pdf_root)
+    check_manager.register_pdf_root(_historical_pdf_root)
 
 
 def auto_organize_audit_results(audit_id: str) -> None:
@@ -111,10 +123,32 @@ def auto_organize_audit_results(audit_id: str) -> None:
         ("identity_mismatch", "identity"),
     )
     moved = {"quarantine": 0, "check": 0, "identity": 0}
+    already_in_destination = {"quarantine": 0, "check": 0, "identity": 0}
+    restored_to_library = 0
     failures = []
+    for item in store.list_audit_items(audit_id, status="passed", limit=100000):
+        source = Path(item["pdf_path"])
+        if not (check_manager.contains_check_path(source) or quarantine_manager.contains_stored_path(source)):
+            continue
+        try:
+            quarantine_manager.restore_after_reaudit(int(item["id"]), "全库重新审核自动恢复")
+            restored_to_library += 1
+        except Exception as exc:
+            failures.append(f"{item.get('id')}: {sanitize_unicode(str(exc))}")
     for source_status, action in actions:
         for item in store.list_audit_items(audit_id, status=source_status, limit=100000):
             try:
+                source = Path(item["pdf_path"])
+                # A full historical audit scans the three problem folders too.
+                # Avoid nesting a file under a new audit ID when it is already
+                # in the folder that matches its fresh classification.
+                if (
+                    (action == "check" and check_manager.contains_check_path(source))
+                    or (action == "quarantine" and quarantine_manager.contains_quarantine_path(source))
+                    or (action == "identity" and quarantine_manager.contains_identity_mismatch_path(source))
+                ):
+                    already_in_destination[action] += 1
+                    continue
                 if action == "check":
                     check_manager.move_to_check(int(item["id"]), "后端自动分流")
                 else:
@@ -133,6 +167,10 @@ def auto_organize_audit_results(audit_id: str) -> None:
         f"自动分流：待人工复核 {moved['check']} 篇 → data/check；"
         f"建议隔离 {moved['quarantine']} 篇 → data/quarantine；"
         f"疑似身份不匹配 {moved['identity']} 篇 → data/Identity mismatch；"
+        f"原位置已正确：复核区 {already_in_destination['check']} 篇、"
+        f"隔离区 {already_in_destination['quarantine']} 篇、"
+        f"身份不匹配区 {already_in_destination['identity']} 篇；"
+        f"重新审核通过并恢复正式库 {restored_to_library} 篇；"
         "只移动文件，不永久删除PDF"
     )
     if failures:
@@ -213,6 +251,12 @@ def create_handler():
                 return self._handle_metadata_list()
             if path.startswith("/api/metadata/") and path.endswith("/download"):
                 return self._handle_metadata_download(path)
+            if path == "/api/problem-metadata/exports/latest":
+                return self._json({"item": store.latest_problem_metadata_export()})
+            if path.startswith("/api/problem-metadata/exports/") and "/download/" in path:
+                return self._handle_problem_metadata_download(path)
+            if path.startswith("/api/problem-metadata/exports/"):
+                return self._handle_problem_metadata_export(path)
             if path.startswith("/api/exports/"):
                 return self._handle_export_download(path)
             if path.startswith("/api/jobs/") and path.endswith("/export/success"):
@@ -261,6 +305,8 @@ def create_handler():
                 return self._handle_restore(path)
             if path.startswith("/api/metadata/") and path.endswith("/generate"):
                 return self._handle_generate_metadata(path)
+            if path == "/api/problem-metadata/exports":
+                return self._handle_start_problem_metadata_export()
             if path.startswith("/api/jobs/") and path.endswith("/export/success"):
                 return self._handle_start_export(path)
             if path.startswith("/api/jobs/") and path.endswith("/pause"):
@@ -583,8 +629,8 @@ def create_handler():
             mode = str(payload.get("mode") or "incremental")
             if knowledge_base and knowledge_base not in KNOWLEDGE_BASES:
                 return self._json({"error": "unknown knowledge base"}, HTTPStatus.BAD_REQUEST)
-            if mode not in {"incremental", "full"}:
-                return self._json({"error": "audit mode must be incremental or full"}, HTTPStatus.BAD_REQUEST)
+            if mode not in {"incremental", "full", "issue_only"}:
+                return self._json({"error": "audit mode must be incremental, full, or issue_only"}, HTTPStatus.BAD_REQUEST)
             if store.has_unpaused_download_jobs():
                 return self._json(
                     {"error": "仍有未暂停的论文任务正在排队或下载；请先暂停全部未完成任务"},
@@ -1000,6 +1046,41 @@ def create_handler():
                 download_name=output_path.name,
             )
 
+        def _handle_start_problem_metadata_export(self):
+            task = problem_metadata_runner.start()
+            return self._json({"item": task}, HTTPStatus.ACCEPTED)
+
+        def _handle_problem_metadata_export(self, path: str):
+            parts = path.strip("/").split("/")
+            if len(parts) != 4:
+                return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+            task = store.get_problem_metadata_export(decode_path_part(parts[3]))
+            if not task:
+                return self._json({"error": "export not found"}, HTTPStatus.NOT_FOUND)
+            return self._json({"item": task})
+
+        def _handle_problem_metadata_download(self, path: str):
+            parts = path.strip("/").split("/")
+            if len(parts) != 6 or parts[4] != "download":
+                return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+            export_id = decode_path_part(parts[3])
+            category = decode_path_part(parts[5])
+            if category not in {"check", "quarantine", "identity_mismatch"}:
+                return self._json({"error": "invalid category"}, HTTPStatus.BAD_REQUEST)
+            task = store.get_problem_metadata_export(export_id)
+            if not task:
+                return self._json({"error": "export not found"}, HTTPStatus.NOT_FOUND)
+            group = next((item for item in task.get("groups", []) if item.get("category") == category), None)
+            output_path = Path(str((group or {}).get("output_path") or "")).resolve()
+            allowed_root = PROBLEM_METADATA_EXPORT_DIR.resolve()
+            if not group or group.get("status") != "finished" or allowed_root not in output_path.parents:
+                return self._json({"error": "export file is not ready"}, HTTPStatus.NOT_FOUND)
+            return self._serve_file(
+                output_path,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                download_name=output_path.name,
+            )
+
         def _handle_export_status(self, path: str):
             parts = path.strip("/").split("/")
             if len(parts) != 5 or parts[3] != "export" or parts[4] != "success":
@@ -1394,6 +1475,7 @@ def run_server(host: str, port: int):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     FAILURE_REPORT_DIR.mkdir(parents=True, exist_ok=True)
     FAILURE_CSV_DIR.mkdir(parents=True, exist_ok=True)
+    PROBLEM_METADATA_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
     QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
     CHECK_DIR.mkdir(parents=True, exist_ok=True)
     IDENTITY_MISMATCH_DIR.mkdir(parents=True, exist_ok=True)
@@ -1414,6 +1496,7 @@ def run_server(host: str, port: int):
     runner.enqueue_batch(store.recover_interrupted_jobs())
     runner.recover_metadata_jobs()
     runner.start_metadata_backfill()
+    recovered_problem_metadata_exports = problem_metadata_runner.recover()
     recovered_audits = audit_runner.recover_interrupted()
     server = ThreadingHTTPServer((host, port), create_handler())
     print(f"Paper Pipeline Web running at http://{host}:{port}")
@@ -1425,6 +1508,8 @@ def run_server(host: str, port: int):
         )
     if recovered_audits:
         print(f"Recovered {len(recovered_audits)} interrupted library audit job(s)")
+    if recovered_problem_metadata_exports:
+        print(f"Recovered {len(recovered_problem_metadata_exports)} problem metadata export(s)")
     if deleted_broken_pdfs:
         print(f"Deleted {deleted_broken_pdfs} previously detected broken PDF file(s)")
     print("Per-CSV post-download quality audit is enabled; hourly full-library polling is disabled")

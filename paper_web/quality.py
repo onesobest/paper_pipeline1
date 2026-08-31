@@ -30,7 +30,7 @@ FULLTEXT_MIN_CHARS = max(1000, int(os.environ.get("PAPER_AUDIT_FULLTEXT_MIN_CHAR
 
 DOI_PATTERN = re.compile(r"10\.\d{4,9}/[-._;()/:A-Z0-9]+", re.IGNORECASE)
 
-RULE_VERSION = "2026-07-31-client-confirmation-v9"
+RULE_VERSION = "2026-08-26-client-confirmation-4.0-supplemental"
 
 # 《论文下载确认(2)》中的明确调整优先于通用排除词：
 # “材料表征”在具体命中词表中被标记为保留，因此它本身不再作为排除证据。
@@ -216,6 +216,16 @@ if RULES_PATH.is_file():
                         "human_context": tuple(configured["human_context"] if "human_context" in configured else fallback.get("human_context") or ()),
                         "human_detection": tuple(configured["human_detection"] if "human_detection" in configured else fallback.get("human_detection") or ()),
                         "review": tuple(configured.get("review") or fallback.get("review") or ()),
+                        "confirmed_keep_by_reason": {
+                            str(reason): tuple(terms)
+                            for reason, terms in (
+                                configured.get("confirmed_keep_by_reason")
+                                or fallback.get("confirmed_keep_by_reason")
+                                or {}
+                            ).items()
+                            if isinstance(terms, (list, tuple))
+                        },
+                        "confirmed_keep_no_core_evidence": bool(configured.get("confirmed_keep_no_core_evidence", fallback.get("confirmed_keep_no_core_evidence", False))),
                     }
     except (OSError, json.JSONDecodeError):
         pass
@@ -245,7 +255,7 @@ def title_similarity(left: object, right: object) -> float:
     return round(max(sequence, token_score, containment), 4)
 
 
-def classify_relevance(knowledge_base: str, title: str = "", abstract: str = "", keywords: str = "") -> Dict:
+def _classify_relevance(knowledge_base: str, title: str = "", abstract: str = "", keywords: str = "") -> Dict:
     rules = RELEVANCE_RULES.get(knowledge_base)
     if not rules:
         return result("manual_review", 0.0, "未知知识库，无法应用相关性规则")
@@ -356,6 +366,66 @@ def classify_relevance(knowledge_base: str, title: str = "", abstract: str = "",
     return relevance_result("manual_review", 0.0, "标题、摘要和关键词中没有足够的直接主题证据", positive, negative, livestock, review, group_hits)
 
 
+def _keep_reason_key(reason: object) -> str:
+    """Return the precise 4.0 table category represented by a rule reason."""
+    text = str(reason or "")
+    if text.startswith("方法、结果、讨论或结论同时出现充分核心证据和排除方向"):
+        return "core_exclusion_conflict"
+    if text.startswith("全文只在 ") and "局部段落命中主题" in text:
+        return "local_background"
+    if text.startswith("相关主题仅在一个非方法/结果/讨论/结论段落出现"):
+        return "background_rejected"
+    if text.startswith("全文只命中宽泛相关词") or text.startswith("只命中宽泛相关词"):
+        return "broad_manual"
+    if text.startswith("标题命中强排除词"):
+        return "title_exclusion"
+    if text.startswith(("涉及原则排除领域", "未命中知识库收录主题，且涉及条件排除方向")):
+        return "conditional_exclusion"
+    if text.startswith("未命中核心主题，且摘要或关键词命中排除方向"):
+        return "abstract_keyword_exclusion"
+    return ""
+
+
+def confirmed_keep_terms(knowledge_base: str, evidence_text: object, reason_key: str) -> list[str]:
+    """Match only words explicitly marked ``保留`` in the matching 4.0 category."""
+    rules = RELEVANCE_RULES.get(knowledge_base) or {}
+    terms = (rules.get("confirmed_keep_by_reason") or {}).get(reason_key) or ()
+    return matched_terms(normalize_title(evidence_text), terms)
+
+
+def _apply_confirmed_keep(
+    knowledge_base: str,
+    classified: Dict,
+    evidence_text: object,
+) -> Dict:
+    """Turn a precise client-confirmed keep word into a formal-library pass.
+
+    This is deliberately keyed by the original reason.  A word such as
+    ``vector`` therefore does not become a global inclusion word; it only
+    changes the exact 4.0 category where the client marked it as 保留.
+    """
+    reason = str(classified.get("reason") or "")
+    reason_key = _keep_reason_key(reason)
+    retained_terms = confirmed_keep_terms(knowledge_base, evidence_text, reason_key)
+    if not retained_terms:
+        return classified
+    retained = ", ".join(retained_terms[:6])
+    return {
+        **classified,
+        "status": "accepted",
+        "score": max(float(classified.get("score") or 0.0), 0.7),
+        "reason": f"甲方确认词语保留，直接通过并保留在正式论文库：{retained}；原判定：{reason}",
+        "confirmed_keep_to_library": True,
+        "confirmed_keep_terms": retained_terms,
+    }
+
+
+def classify_relevance(knowledge_base: str, title: str = "", abstract: str = "", keywords: str = "") -> Dict:
+    """Classify metadata and apply the 4.0 word-level direct-keep supplement."""
+    classified = _classify_relevance(knowledge_base, title, abstract, keywords)
+    return _apply_confirmed_keep(knowledge_base, classified, " ".join((title, abstract, keywords)))
+
+
 def extract_pdf_fulltext(path: Path, prefix_pages: list[str] | None = None) -> Dict:
     """Extract the readable article body from all PDF pages, excluding references when possible."""
     empty = {
@@ -413,7 +483,7 @@ def extract_pdf_fulltext(path: Path, prefix_pages: list[str] | None = None) -> D
         return {**empty, "error": f"PDF全文提取失败：{exc}"}
 
 
-def classify_fulltext_relevance(
+def _classify_fulltext_relevance(
     knowledge_base: str,
     fulltext: Dict,
     title: str = "",
@@ -560,6 +630,45 @@ def classify_fulltext_relevance(
         negative,
         review,
     )
+
+
+def classify_fulltext_relevance(
+    knowledge_base: str,
+    fulltext: Dict,
+    title: str = "",
+    abstract: str = "",
+    keywords: str = "",
+) -> Dict:
+    """Apply the full-text rule, then the client's word-level direct keeps.
+
+    A 4.0 word marked ``保留`` is a supplemental, reason-scoped exception.  It
+    passes the paper into the formal library; it does not expand the knowledge
+    base globally or override an actual PDF identity mismatch.
+    """
+    classified = _classify_fulltext_relevance(knowledge_base, fulltext, title, abstract, keywords)
+    rules = RELEVANCE_RULES.get(knowledge_base) or {}
+    evidence_text = normalize_title(" ".join((
+        title,
+        abstract,
+        keywords,
+        str(fulltext.get("text") or ""),
+    )))
+    reason = str(classified.get("reason") or "")
+
+    # The reason-level “完整正文未发现核心证据” row is intentionally kept as
+    # manual review.  The user's current instruction promotes explicit *word*
+    # rows marked 保留, not every 4.0 summary-row decision.
+    if str(classified.get("status") or "") == "rejected" and (
+        rules.get("confirmed_keep_no_core_evidence")
+        and reason == "已扫描可提取全文，未在正文方法、结果或结论中发现知识库核心研究证据"
+    ):
+        return {
+            **classified,
+            "status": "manual_review",
+            "score": max(float(classified.get("score") or 0.0), 0.1),
+            "reason": f"甲方确认保留，转人工复核：完整正文未发现核心证据；原判定：{reason}",
+        }
+    return _apply_confirmed_keep(knowledge_base, classified, evidence_text)
 
 
 def _without_references(text: str) -> str:

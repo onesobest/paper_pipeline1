@@ -205,12 +205,13 @@ class QualityRulesTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "accepted")
 
-    def test_enzyme_and_metabolic_engineering_are_excluded(self):
+    def test_client_retained_metabolic_engineering_title_is_accepted(self):
         result = classify_relevance(
             "vaccine_vector",
             "Metabolic engineering of an expression system for a microbial cell factory",
         )
-        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["status"], "accepted")
+        self.assertTrue(result["confirmed_keep_to_library"])
 
     def test_plant_expression_research_is_excluded_from_vaccine_library(self):
         result = classify_relevance(
@@ -219,12 +220,13 @@ class QualityRulesTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "rejected")
 
-    def test_petrochemical_expression_research_is_excluded(self):
+    def test_client_retained_petrochemical_term_is_accepted(self):
         result = classify_relevance(
             "vaccine_vector",
             "Recombinant protein expression for a petrochemical process",
         )
-        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["status"], "accepted")
+        self.assertTrue(result["confirmed_keep_to_library"])
 
     def test_material_characterization_is_allowed_for_nanoadjuvant(self):
         result = classify_relevance(
@@ -343,19 +345,79 @@ class QualityRulesTests(unittest.TestCase):
         self.assertEqual(result["status"], "rejected")
         self.assertIn("全文", result["reason"])
 
-    def test_fulltext_no_core_evidence_is_suggested_as_irrelevant(self):
+    def test_fulltext_no_core_evidence_is_retained_for_vaccine_review(self):
         text = " ".join(["This study examines cell metabolism and enzyme activity in cultured cells."] * 150)
         result = classify_fulltext_relevance("vaccine_vector", fulltext_record(text), "Cell metabolism")
-        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["status"], "manual_review")
+        self.assertIn("甲方确认保留", result["reason"])
 
-    def test_single_background_mention_outside_focus_sections_is_rejected(self):
-        background = "ELISA immunoassay antibody detection has been reported previously. "
+    def test_unconfirmed_background_term_keeps_original_manual_review(self):
+        background = "Molecular docking has been reported previously. "
+        unrelated = "This work characterizes cellular metabolism and enzyme kinetics. " * 160
+        record = fulltext_record(background + unrelated)
+        record["focus_text"] = unrelated
+
+        result = classify_fulltext_relevance("antigen_antibody_detection", record)
+
+        self.assertEqual(result["status"], "manual_review")
+        self.assertNotIn("默认删除", result["reason"])
+
+    def test_confirmed_background_term_is_directly_accepted(self):
+        background = "Protein expression has been reported previously. "
+        unrelated = "This work characterizes cellular metabolism and enzyme kinetics. " * 160
+        record = fulltext_record(background + unrelated)
+        record["focus_text"] = unrelated
+
+        result = classify_fulltext_relevance("vaccine_vector", record)
+
+        self.assertEqual(result["status"], "accepted")
+        self.assertTrue(result["confirmed_keep_to_library"])
+
+    def test_unconfirmed_background_term_is_not_retained(self):
+        background = "Protein expression has been reported previously. "
         unrelated = "This work characterizes cellular metabolism and enzyme kinetics. " * 160
         record = fulltext_record(background + unrelated)
         record["focus_text"] = unrelated
         result = classify_fulltext_relevance("antigen_antibody_detection", record)
         self.assertEqual(result["status"], "rejected")
-        self.assertIn("背景引用", result["reason"])
+        self.assertNotIn("甲方确认保留", result["reason"])
+
+    def test_antigen_confirmed_local_term_is_directly_accepted(self):
+        background = "Sample Pretreatment has been reported previously. "
+        unrelated = "This work characterizes cellular metabolism and enzyme kinetics. " * 160
+        record = fulltext_record(background + unrelated)
+        record["focus_text"] = unrelated
+
+        result = classify_fulltext_relevance("antigen_antibody_detection", record)
+
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["confirmed_keep_terms"], ["sample pretreatment"])
+
+    def test_antigen_confirmed_broad_word_is_directly_accepted(self):
+        result = classify_relevance("antigen_antibody_detection", "Vector construction study")
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["confirmed_keep_terms"], ["vector"])
+
+    def test_confirmed_title_exclusion_term_is_directly_accepted(self):
+        text = "This study examines cellular metabolism and enzyme kinetics. " * 150
+        result = classify_fulltext_relevance(
+            "vaccine_vector",
+            fulltext_record(text),
+            "Cell factory engineering for microbial production",
+        )
+
+        self.assertEqual(result["status"], "accepted")
+        self.assertTrue(result["confirmed_keep_to_library"])
+
+    def test_unconfirmed_title_exclusion_term_remains_rejected(self):
+        text = "This study examines plant cells and enzyme kinetics. " * 150
+        result = classify_fulltext_relevance(
+            "vaccine_vector",
+            fulltext_record(text),
+            "Plant disease resistance engineering",
+        )
+
+        self.assertEqual(result["status"], "rejected")
 
     def test_partial_fulltext_with_broad_term_is_not_rejected(self):
         record = fulltext_record(

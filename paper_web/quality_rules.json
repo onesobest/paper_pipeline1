@@ -1,7 +1,7 @@
 {
   "_meta": {
-    "version": "2026-07-31-client-confirmation-v9",
-    "description": "落实《论文下载确认(2)》：检测方法类人类医学可保留，病例/仅测序/仅生物标志物排除；材料表征不再单独作为排除证据；完整全文单一非核心段落命中按背景引用处理。"
+    "version": "2026-08-26-client-confirmation-4.0-supplemental",
+    "description": "《论文待确认信息_4.0WSH-改》作为既有规则的补充：仅意见栏标记“保留”的具体词，在其对应原因分类下直接通过并保留在正式论文库；不覆盖既有词表和判定逻辑。PDF 身份已明确不一致仍保留并重新鉴定真实 DOI/身份。"
   },
   "antigen_antibody_detection": {
     "strong_positive": [
@@ -140,7 +140,20 @@
     ],
     "review": [
       "chromatography", "mass spectrometry", "色谱", "质谱"
-    ]
+    ],
+    "confirmed_keep_by_reason": {
+      "local_background": [
+        "detect", "sample pretreatment", "pathogenesis", "polymerase chain reaction"
+      ],
+      "background_rejected": [
+        "detect", "sample pretreatment", "pathogenesis", "polymerase chain reaction"
+      ],
+      "broad_manual": ["vector", "antibody", "antigen"],
+      "identity_unverified": [
+        "molecular detection", "multiplex pcr", "porcine epidemic diarrhea virus",
+        "qpcr", "sequencing", "taqman probe"
+      ]
+    }
   },
   "vaccine_vector": {
     "strong_positive": [
@@ -205,6 +218,46 @@
     ],
     "human_context": [],
     "human_detection": [],
-    "review": []
+    "review": [],
+    "confirmed_keep_no_core_evidence": true,
+    "confirmed_keep_by_reason": {
+      "core_exclusion_conflict": ["cell factory"],
+      "local_background": [
+        "protein expression", "vector", "expression vector", "nanoparticle", "recombinant protein",
+        "protein purification", "adjuvant", "liposome", "nanomaterial", "nanomaterials", "vaccine",
+        "protein design", "mammalian expression", "baculovirus expression", "plasmid vector",
+        "yeast expression", "e. coli expression", "lentiviral vector", "prokaryotic expression",
+        "vaccine antigen", "poxvirus", "protein expression system", "vaccine adjuvant",
+        "lipid nanoparticle", "plga", "subunit vaccine", "novel vaccine", "recombinant antigen",
+        "viral vector vaccine", "cho cell expression"
+      ],
+      "broad_manual": ["vector", "antibody", "antigen", "recombinant", "载体", "抗原"],
+      "background_rejected": [
+        "protein expression", "vector", "expression vector", "nanoparticle", "recombinant protein",
+        "protein purification", "adjuvant", "liposome", "nanomaterial", "nanomaterials", "vaccine",
+        "protein design", "mammalian expression", "plasmid vector", "lentiviral vector",
+        "prokaryotic expression", "viral vector vaccine", "cho cell expression",
+        "heterologous expression", "expression system", "nanomaterial",
+        "nanomaterials", "expression system", "expression vector", "liposome", "protein purification",
+        "protein design", "vaccine", "expression plasmid", "baculovirus expression", "mammalian expression",
+        "yeast expression", "virus like particle", "virus-like particle", "recombinant plasmid",
+        "e. coli expression", "eukaryotic expression", "plasmid construction", "protein expression system",
+        "lipid nanoparticle", "vaccination", "vector construction", "plga", "vaccine production",
+        "insect cell expression", "recombinant protein production", "subunit vaccine", "aav vector",
+        "therapeutic vaccine", "vaccine adjuvant", "antigen design", "epitope design", "novel vaccine",
+        "poxvirus", "protein expression vector", "recombinant antigen", "recombinant protein preparation",
+        "vaccine antigen", "壳聚糖", "纳米材料"
+      ],
+      "title_exclusion": ["metabolic engineering", "cell factory"],
+      "conditional_exclusion": ["petrochemical", "cosmetic ingredient"],
+      "abstract_keyword_exclusion": ["enzyme engineering", "cell factory"],
+      "identity_unverified": [
+        "heterologous expression", "expression system", "expression plasmid", "recombinant protein",
+        "yeast expression", "baculovirus expression", "insect cell expression", "protein purification",
+        "recombinant protein production", "protein expression", "e. coli expression", "vaccine",
+        "adjuvant", "attenuated vaccine", "recombinant protein expression", "subunit vaccine",
+        "virus like particle"
+      ]
+    }
   }
 }

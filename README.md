@@ -308,7 +308,9 @@ python -m py_compile web_app.py paper_web/*.py
 `data/quarantine/`，`identity_mismatch` 自动移入 `data/Identity mismatch/`。以上操作只移动
 PDF，不永久删除，并可在前端预览和恢复。页面中的批量按钮用于重试自动分流失败或处理旧审核记录。
 
-每个 CSV 下载批次完成后，该批次审计会在后台自动运行，也可通过前端手动发起完整审核。系统先读取
+每个 CSV 下载批次完成后，该批次审计会在后台自动运行，也可通过前端手动发起完整审核。手动“重新审核全部论文”会一并扫描
+`data/pdfs/`、`data/check/`、`data/quarantine/` 和 `data/Identity mismatch/` 中的现存 PDF；已在正确问题目录的论文不会被重复移动。
+系统先读取
 `data/audit_metadata/` 下已生成的临时 Excel，使用标题、摘要和关键词判断相关性；只有缺少可用
 元数据或规则无法定论时，才读取 PDF 全文补充判断。全文分析会排除参考文献，重点检查方法、结果和
 结论中的重复核心证据；只在引言或背景中偶然提到相关词不会自动保留。Excel 快速结果的身份状态为 `not_checked`，

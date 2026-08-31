@@ -481,6 +481,114 @@ class QualityWorkflowTests(unittest.TestCase):
         self.assertEqual(second["completed"], 1)
         self.assertTrue(source.exists(), "自动增量审计不得移动或删除 PDF")
 
+    def test_full_audit_discovers_pdfs_in_review_and_isolation_roots(self):
+        pdf_root = self.root / "pdfs"
+        check_root = self.root / "check"
+        quarantine_root = self.root / "quarantine"
+        identity_root = self.root / "Identity mismatch"
+        paths = [
+            pdf_root / "vaccine_vector" / "English" / "formal.pdf",
+            check_root / "vaccine_vector" / "en" / "review.pdf",
+            quarantine_root / "antigen_antibody_detection" / "en" / "quarantined.pdf",
+            identity_root / "antigen_antibody_detection" / "en" / "mismatch.pdf",
+        ]
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"%PDF-test")
+
+        runner = LibraryAuditRunner(self.store, pdf_root, quarantine_root)
+        for root in (check_root, quarantine_root, identity_root):
+            runner.register_pdf_root(root)
+
+        self.assertEqual({path.resolve() for path in runner._pdf_paths()}, {path.resolve() for path in paths})
+
+    def test_issue_only_audit_excludes_formal_pdf_library(self):
+        pdf_root = self.root / "pdfs"
+        check_root = self.root / "check"
+        quarantine_root = self.root / "quarantine"
+        identity_root = self.root / "Identity mismatch"
+        formal = pdf_root / "vaccine_vector" / "English" / "formal.pdf"
+        issues = [
+            check_root / "vaccine_vector" / "en" / "review.pdf",
+            quarantine_root / "antigen_antibody_detection" / "en" / "quarantined.pdf",
+            identity_root / "antigen_antibody_detection" / "en" / "mismatch.pdf",
+        ]
+        for path in [formal, *issues]:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"%PDF-test")
+
+        runner = LibraryAuditRunner(self.store, pdf_root, quarantine_root)
+        for root in (check_root, quarantine_root, identity_root):
+            runner.register_pdf_root(root)
+            runner.register_issue_pdf_root(root)
+
+        self.assertEqual({path.resolve() for path in runner._pdf_paths(issue_only=True)}, {path.resolve() for path in issues})
+        audit_id = runner.create(mode="issue_only")
+        self._wait_for_audit(audit_id)
+        audit = self.store.get_audit_job(audit_id)
+        audited_paths = {Path(item["pdf_path"]).resolve() for item in self.store.list_audit_items(audit_id)}
+        self.assertEqual(audit["mode"], "issue_only")
+        self.assertEqual(audit["total"], len(issues))
+        self.assertEqual(audited_paths, {path.resolve() for path in issues})
+
+    def test_reaudit_pass_restores_a_checked_pdf_to_its_original_library_path(self):
+        pdf_root = self.root / "pdfs"
+        check_root = self.root / "check"
+        quarantine_root = self.root / "quarantine"
+        original = pdf_root / "vaccine_vector" / "English" / "job" / "paper.pdf"
+        original.parent.mkdir(parents=True)
+        original.write_bytes(b"%PDF-test")
+        upload = self.root / "papers.csv"
+        upload.write_text("doi\n10.1000/restored\n", encoding="utf-8")
+        self.store.create_job(
+            "job-restore", upload.name, upload, ["10.1000/restored"],
+            "vaccine_vector", "wos", "en",
+        )
+        paper_item = self.store.get_job_with_items("job-restore")["items"][0]
+        self.store.set_item_status(paper_item["id"], "success", original)
+        self.store.create_audit_job("audit-old", "vaccine_vector")
+        self.store.save_audit_item(
+            "audit-old",
+            {
+                "paper_item_id": paper_item["id"],
+                "knowledge_base": "vaccine_vector",
+                "language": "en",
+                "pdf_path": str(original),
+                "identity_status": "passed",
+                "relevance_status": "manual_review",
+                "audit_status": "manual_review",
+            },
+        )
+        old_item = self.store.list_audit_items("audit-old")[0]
+        check_manager = CheckManager(self.store, pdf_root, check_root)
+        moved = check_manager.move_to_check(old_item["id"], "test")
+        self.assertFalse(original.exists())
+
+        self.store.create_audit_job("audit-new", "vaccine_vector")
+        self.store.save_audit_item(
+            "audit-new",
+            {
+                "paper_item_id": paper_item["id"],
+                "knowledge_base": "vaccine_vector",
+                "language": "en",
+                "pdf_path": moved["check_path"],
+                "identity_status": "passed",
+                "relevance_status": "accepted",
+                "audit_status": "passed",
+            },
+        )
+        new_item = self.store.list_audit_items("audit-new")[0]
+        manager = QuarantineManager(self.store, pdf_root, quarantine_root)
+        manager.register_pdf_root(check_root)
+
+        result = manager.restore_after_reaudit(new_item["id"], "test")
+
+        self.assertEqual(Path(result["restored_path"]), original)
+        self.assertTrue(original.exists())
+        self.assertFalse(Path(moved["check_path"]).exists())
+        self.assertEqual(self.store.list_check_records()[0]["status"], "restored")
+        self.assertEqual(self.store.get_job_with_items("job-restore")["items"][0]["status"], "success")
+
     def test_backend_restart_recovers_queued_audit(self):
         pdf_root = self.root / "pdfs"
         source = pdf_root / "antigen_antibody_detection" / "English" / "job" / "paper.pdf"

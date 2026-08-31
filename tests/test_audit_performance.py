@@ -82,6 +82,45 @@ class AuditPerformanceTests(unittest.TestCase):
                 )
             self.assertEqual(result["audit_status"], "passed")
 
+    def test_identity_unverified_confirmed_keep_word_passes_to_library(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            pdf_root = root / "pdfs"
+            pdf = pdf_root / "paper.pdf"
+            pdf.parent.mkdir(parents=True)
+            pdf.write_bytes(b"%PDF-test")
+            store = PaperStore(root / "store.sqlite3")
+            runner = LibraryAuditRunner(store, pdf_root, root / "quarantine")
+            identity = {
+                "status": "unverified",
+                "reason": "PDF 缺少可核验 DOI",
+                "detected_dois": [],
+                "pdf_title": "",
+                "title_similarity": None,
+            }
+            relevance = {"status": "accepted", "reason": "命中直接主题证据", "score": 0.8}
+            with (
+                patch("paper_web.audit.validate_pdf", return_value=(True, "")),
+                patch(
+                    "paper_web.audit._pdf_record",
+                    return_value={"_pdf_text": "Protein expression platform", "_pdf_page_texts": []},
+                ),
+                patch("paper_web.audit.validate_pdf_identity", return_value=identity),
+                patch("paper_web.audit.classify_relevance", return_value=relevance),
+            ):
+                result = runner._audit_one_pdf(
+                    pdf,
+                    None,
+                    "vaccine_vector",
+                    "en",
+                    "10.1000/example",
+                    None,
+                    "pdf_full",
+                )
+            self.assertEqual(result["audit_status"], "passed")
+            self.assertEqual(result["relevance_status"], "accepted")
+            self.assertIn("正式论文库", result["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

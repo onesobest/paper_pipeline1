@@ -28,6 +28,7 @@ const state = {
   auditLimit: 200,
   auditItemsRequestToken: 0,
   quarantineItems: [],
+  problemMetadataExport: null,
   libraryStats: {
     vaccine_vector: 0,
     antigen_antibody_detection: 0,
@@ -326,19 +327,29 @@ document.querySelector("#app").innerHTML = `
       <header class="job-header metadata-header">
         <div class="title-block">
           <h2>论文质量审核</h2>
-          <div class="subtle">每个 CSV 批次下载或“重试失败项”完成后，后台立即审核该批次并更新论文元数据</div>
+          <div class="subtle">每个 CSV 批次下载或“重试失败项”完成后，后台立即审核该批次并更新论文元数据；全库重新审核会同时扫描正式库、复核区、隔离区和身份不匹配区</div>
           <div class="save-path">自动分流：待人工复核 → data/check/；建议隔离 → data/quarantine/；疑似身份不匹配 → data/Identity mismatch/。仅移动，不删除PDF，可预览和恢复。</div>
         </div>
         <div id="ocr-status" class="save-path">远程 OCR：正在检查…</div>
         <div class="actions">
           <input id="quality-reviewer" class="reviewer-input" value="人工审核" aria-label="审核人" />
           <select id="audit-kb"><option value="">全部知识库</option><option value="antigen_antibody_detection">抗原抗体检测</option><option value="vaccine_vector">疫苗载体</option></select>
-          <button id="start-audit" type="button">审核当前已下载PDF</button>
+          <button id="start-issue-audit" type="button" class="issue-audit-action">重新审核问题目录</button>
+          <button id="start-audit" type="button">重新审核全部论文</button>
           <button id="refresh-quality" type="button" class="secondary">刷新</button>
         </div>
       </header>
 
       <section class="quality-grid">
+        <article class="quality-card problem-metadata-card">
+          <div class="quality-card-head">
+            <div><h3>问题目录元数据 Excel</h3><span>只读取 data/check、data/quarantine 和 data/Identity mismatch；不会移动、重命名或修改 PDF。</span></div>
+            <div class="quality-actions"><button id="start-problem-metadata-export" type="button">生成三张 Excel</button><button id="refresh-problem-metadata-export" type="button" class="secondary">刷新</button></div>
+          </div>
+          <div id="problem-metadata-summary" class="audit-summary">尚未生成问题目录元数据 Excel</div>
+          <div id="problem-metadata-groups" class="problem-metadata-groups"></div>
+        </article>
+
         <article class="quality-card">
           <div class="quality-card-head audit-card-head">
             <div><h3>下载后论文库审计</h3><span>从左侧“审核记录”选择批次；同一文件未变化时不会重复审核，三类问题论文完成后自动分流</span></div>
@@ -400,6 +411,7 @@ const el = {
   qualityReviewer: document.querySelector("#quality-reviewer"),
   ocrStatus: document.querySelector("#ocr-status"),
   auditKb: document.querySelector("#audit-kb"),
+  startIssueAudit: document.querySelector("#start-issue-audit"),
   startAudit: document.querySelector("#start-audit"),
   refreshQuality: document.querySelector("#refresh-quality"),
   auditStatus: document.querySelector("#audit-status"),
@@ -410,6 +422,10 @@ const el = {
   auditBody: document.querySelector("#audit-body"),
   quarantineCount: document.querySelector("#quarantine-count"),
   quarantineBody: document.querySelector("#quarantine-body"),
+  startProblemMetadataExport: document.querySelector("#start-problem-metadata-export"),
+  refreshProblemMetadataExport: document.querySelector("#refresh-problem-metadata-export"),
+  problemMetadataSummary: document.querySelector("#problem-metadata-summary"),
+  problemMetadataGroups: document.querySelector("#problem-metadata-groups"),
   libraryTotal: document.querySelector("#library-total"),
   libraryVaccineCount: document.querySelector("#library-vaccine-count"),
   libraryAntigenCount: document.querySelector("#library-antigen-count"),
@@ -540,6 +556,9 @@ el.navButtons.forEach((button) => {
 });
 el.refreshMetadata.addEventListener("click", loadMetadata);
 el.refreshQuality.addEventListener("click", loadQuality);
+el.startProblemMetadataExport.addEventListener("click", startProblemMetadataExport);
+el.refreshProblemMetadataExport.addEventListener("click", loadProblemMetadataExport);
+el.startIssueAudit.addEventListener("click", startIssueAudit);
 el.startAudit.addEventListener("click", startAudit);
 el.auditKb.addEventListener("change", async () => {
   state.auditKnowledgeBase = el.auditKb.value;
@@ -968,18 +987,20 @@ async function loadMetadata() {
 async function loadQuality() {
   try {
     el.refreshQuality.disabled = true;
-    const [auditsResponse, quarantineResponse, ocrResponse] = await Promise.all([
+    const [auditsResponse, quarantineResponse, ocrResponse, problemMetadataResponse] = await Promise.all([
       fetch("/api/audits"),
       fetch("/api/quarantine"),
       fetch("/api/ocr/status"),
+      fetch("/api/problem-metadata/exports/latest"),
     ]);
-    const [audits, quarantine, ocr] = await Promise.all([
-      auditsResponse.json(), quarantineResponse.json(), ocrResponse.json(),
+    const [audits, quarantine, ocr, problemMetadata] = await Promise.all([
+      auditsResponse.json(), quarantineResponse.json(), ocrResponse.json(), problemMetadataResponse.json(),
     ]);
     if (!auditsResponse.ok) throw new Error(audits.error || "审计任务加载失败");
     if (!quarantineResponse.ok) throw new Error(quarantine.error || "隔离区加载失败");
     state.audits = audits.items || [];
     state.quarantineItems = quarantine.items || [];
+    state.problemMetadataExport = problemMetadataResponse.ok ? (problemMetadata.item || null) : null;
     state.ocrStatus = ocrResponse.ok ? ocr : { enabled: false, configured: false, healthy: false, message: ocr.error || "OCR 状态读取失败" };
     const activeAudit = state.audits.find((item) => ["queued", "running"].includes(item.status));
     const selectedAudit = state.audits.find((item) => item.id === state.currentAuditId);
@@ -1048,6 +1069,74 @@ function renderQuality() {
   el.ocrStatus.textContent = `远程 PaddleOCR：${ocrLabel} · 仅扫描普通全文提取失败的 PDF · 并发 ${Number(ocr.workers || 0)} · 最多 ${Number(ocr.max_pages || 0)} 页 · ${ocr.message || ""}`;
   renderAudits();
   renderQuarantine();
+  renderProblemMetadataExport();
+}
+
+async function loadProblemMetadataExport() {
+  try {
+    el.refreshProblemMetadataExport.disabled = true;
+    const response = await fetch("/api/problem-metadata/exports/latest");
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error || "问题目录导出状态加载失败");
+    state.problemMetadataExport = payload.item || null;
+    renderProblemMetadataExport();
+  } catch (error) {
+    if (state.view === "quality") alert(error.message);
+  } finally {
+    el.refreshProblemMetadataExport.disabled = false;
+  }
+}
+
+function renderProblemMetadataExport() {
+  const task = state.problemMetadataExport;
+  const running = ["queued", "running"].includes(task?.status);
+  el.startProblemMetadataExport.disabled = running;
+  el.startProblemMetadataExport.textContent = running ? "正在生成…" : (task ? "重新生成三张 Excel" : "生成三张 Excel");
+  if (!task) {
+    el.problemMetadataSummary.textContent = "尚未生成。生成过程仅读取问题目录及已有审核/元数据记录。";
+    el.problemMetadataGroups.innerHTML = "";
+    return;
+  }
+  const total = Number(task.total || 0);
+  const completed = Number(task.completed || 0);
+  const percent = total ? Math.min(100, Math.round(completed * 100 / total)) : (task.status === "finished" ? 100 : 0);
+  const status = statusLabels[task.status] || task.status;
+  el.problemMetadataSummary.innerHTML = `<div class="audit-progress-block ${task.status === "finished" ? "is-finished" : (task.status === "error" ? "is-error" : "is-running")}">
+    <div class="audit-progress-head"><strong>${completed.toLocaleString()} / ${total.toLocaleString()}</strong><span class="audit-progress-percent">${escapeHtml(status)} · ${percent}%</span></div>
+    <div class="audit-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}"><i style="width:${percent}%"></i></div>
+    <span>阶段：${escapeHtml(problemMetadataStageLabel(task.stage))} · 已匹配 ${Number(task.matched || 0).toLocaleString()} · 待人工确认 ${Number(task.unmatched || 0).toLocaleString()} · 失败 ${Number(task.failed || 0).toLocaleString()}<br>${escapeHtml(task.message || "")}</span>
+  </div>`;
+  const labels = { check: "check", quarantine: "quarantine", identity_mismatch: "Identity mismatch" };
+  el.problemMetadataGroups.innerHTML = (task.groups || []).map((group) => {
+    const groupTotal = Number(group.total || 0);
+    const groupCompleted = Number(group.completed || 0);
+    const groupPercent = groupTotal ? Math.min(100, Math.round(groupCompleted * 100 / groupTotal)) : (group.status === "finished" ? 100 : 0);
+    const download = group.status === "finished"
+      ? `<a class="secondary" href="/api/problem-metadata/exports/${jobPath(task.id)}/download/${group.category}" download>下载 ${escapeHtml(group.category)}_metadata.xlsx</a>`
+      : "";
+    return `<article class="problem-metadata-group"><div><strong>${escapeHtml(labels[group.category] || group.category)}</strong><small>${groupCompleted.toLocaleString()} / ${groupTotal.toLocaleString()} · 已匹配 ${Number(group.matched || 0).toLocaleString()} · 待确认 ${Number(group.unmatched || 0).toLocaleString()}</small><div class="metadata-progress-track"><i style="width:${groupPercent}%"></i></div><small>${escapeHtml(group.message || "等待开始")}</small></div><div class="quality-actions"><span class="badge metadata-${escapeHtml(group.status)}">${escapeHtml(statusLabels[group.status] || group.status)}</span>${download}</div></article>`;
+  }).join("");
+}
+
+function problemMetadataStageLabel(stage) {
+  return { queued: "排队中", scanning: "扫描文件", writing: "写入 Excel", finished: "已完成", error: "发生错误" }[stage] || stage || "等待开始";
+}
+
+async function startProblemMetadataExport() {
+  if (!confirm("将扫描三个问题目录并生成三张 Excel。该操作只读取 PDF、审核记录和现有元数据，不会移动或修改 PDF。确定开始吗？")) return;
+  try {
+    el.startProblemMetadataExport.disabled = true;
+    const response = await fetch("/api/problem-metadata/exports", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error || "问题目录元数据任务启动失败");
+    state.problemMetadataExport = payload.item || state.problemMetadataExport;
+    renderProblemMetadataExport();
+    await loadQuality();
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    if (el.startProblemMetadataExport.isConnected) el.startProblemMetadataExport.disabled = false;
+  }
 }
 
 function renderAudits() {
@@ -1074,7 +1163,9 @@ function renderAudits() {
   // more than one download task.
   const auditScope = audit?.mode === "full"
     ? "全库完整审核"
-    : (audit?.paper_job_id ? "CSV批次审核" : "历史全局增量审核");
+    : (audit?.mode === "issue_only"
+      ? "问题目录重新审核（不含正式库）"
+      : (audit?.paper_job_id ? "CSV批次审核" : "历史全局增量审核"));
   const auditTrigger = audit?.automatic ? "后端自动触发" : "人工发起";
   const strategyLabel = audit?.strategy === "metadata_first" ? "Excel 元数据优先" : "PDF 完整扫描（旧任务）";
   const auditTotal = Number(filtered?.total ?? audit?.total ?? 0);
@@ -1160,7 +1251,9 @@ function renderAuditHistory() {
   el.qualityAuditList.innerHTML = state.audits.map((audit) => {
     const modeLabel = audit.mode === "full"
       ? "全库完整审核"
-      : (audit.paper_job_id ? "CSV批次审核" : "历史全局增量审核");
+      : (audit.mode === "issue_only"
+        ? "问题目录重新审核"
+        : (audit.paper_job_id ? "CSV批次审核" : "历史全局增量审核"));
     const statusLabel = statusLabels[audit.status] || audit.status;
     const timestamp = audit.created_at ? new Date(audit.created_at * 1000) : null;
     const dateLabel = timestamp
@@ -1206,10 +1299,20 @@ function renderQuarantine() {
 }
 
 async function startAudit() {
-  if (!confirm("将按当前新规则完整审核正式目录中的全部 PDF；检测完成后三类问题论文自动移动到对应目录，但不会删除PDF。确定开始吗？")) return;
+  if (!confirm("将按当前规则完整审核正式库、复核区、隔离区和身份不匹配区中的全部 PDF；检测完成后会重新分流，但不会删除 PDF。已经位于正确问题目录的 PDF 不会被重复移动。确定开始吗？")) return;
   const response = await postJson("/api/audits", {
     knowledge_base: el.auditKb.value,
     mode: "full",
+  });
+  state.currentAuditId = response.audit_id;
+  await loadQuality();
+}
+
+async function startIssueAudit() {
+  if (!confirm("只重新审核 data/check、data/quarantine 和 data/Identity mismatch 中的 PDF，不会扫描 data/pdfs 正式库。审核结束后将按当前规则重新分流：通过的论文恢复至正式库；不会删除 PDF。确定开始吗？")) return;
+  const response = await postJson("/api/audits", {
+    knowledge_base: el.auditKb.value,
+    mode: "issue_only",
   });
   state.currentAuditId = response.audit_id;
   await loadQuality();

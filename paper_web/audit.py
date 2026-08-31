@@ -25,6 +25,7 @@ from .text_safety import sanitize_unicode
 from .quality import (
     classify_fulltext_relevance,
     classify_relevance,
+    confirmed_keep_terms,
     extract_pdf_fulltext,
     pdf_parser_available,
     validate_ocr_identity,
@@ -104,6 +105,9 @@ class LibraryAuditRunner:
         self.store = store
         self.pdf_root = Path(pdf_root)
         self.pdf_roots = {self.pdf_root.resolve()}
+        # Problem directories are tracked separately so an issue-only audit can
+        # never include the formal data/pdfs library by accident.
+        self.issue_pdf_roots: set[Path] = set()
         self.quarantine_root = Path(quarantine_root)
         self.metadata_root = Path(metadata_root) if metadata_root else None
         self.on_metadata_changed = on_metadata_changed
@@ -118,6 +122,11 @@ class LibraryAuditRunner:
     def register_pdf_root(self, pdf_root: Path) -> None:
         with self._lock:
             self.pdf_roots.add(Path(pdf_root).resolve())
+
+    def register_issue_pdf_root(self, pdf_root: Path) -> None:
+        """Register one review/isolation directory for issue-only re-audits."""
+        with self._lock:
+            self.issue_pdf_roots.add(Path(pdf_root).resolve())
 
     def set_audit_finished_callback(self, callback: Callable[[str], None] | None) -> None:
         self._audit_finished_callback = callback
@@ -141,9 +150,9 @@ class LibraryAuditRunner:
             _write_fulltext_cache(cache_path, result)
         return result
 
-    def _pdf_paths(self) -> list[Path]:
+    def _pdf_paths(self, issue_only: bool = False) -> list[Path]:
         with self._lock:
-            roots = list(self.pdf_roots)
+            roots = list(self.issue_pdf_roots if issue_only else self.pdf_roots)
         paths = {}
         for root in roots:
             for path in root.rglob("*.pdf"):
@@ -208,9 +217,10 @@ class LibraryAuditRunner:
                 raise RuntimeError("已有审核任务正在运行，请等待完成后再重新审核")
             result = self.store.delete_audit_job(audit_id)
             self._refresh_final_metadata(result.get("paper_job_ids") or [])
+            previous_mode = str(result.get("mode") or "full")
             result["reaudit_id"] = self.create(
                 knowledge_base=str(result.get("knowledge_base") or ""),
-                mode="full",
+                mode=previous_mode if previous_mode in {"full", "issue_only"} else "full",
                 automatic=True,
                 strategy="metadata_first",
             )
@@ -336,9 +346,10 @@ class LibraryAuditRunner:
         if strategy == "metadata_first" and self.metadata_root:
             metadata_index, metadata_stats = load_metadata_audit_index(self.metadata_root)
         inventory = self.store.pdf_inventory()
+        issue_only = mode == "issue_only"
         paths = [
             path
-            for path in self._pdf_paths()
+            for path in self._pdf_paths(issue_only=issue_only)
             if (
                 (
                     not selected_paper_job_id
@@ -364,9 +375,10 @@ class LibraryAuditRunner:
                 if current_signature(path) != previous.get(str(path.resolve()).lower())
             ]
         counts = self.store.audit_counts(audit_id)
-        scan_message = "元数据优先扫描中：先读本批次 Excel，疑难项再读取 PDF；完成后三类问题论文自动分流，不永久删除PDF"
+        scan_scope = "问题目录（不含 data/pdfs 正式库）" if issue_only else "论文库"
+        scan_message = f"{scan_scope}元数据优先扫描中：先读本批次 Excel，疑难项再读取 PDF；完成后三类问题论文自动分流，不永久删除PDF"
         if strategy != "metadata_first":
-            scan_message = "PDF 完整扫描中；完成后三类问题论文自动分流，不永久删除PDF"
+            scan_message = f"{scan_scope} PDF 完整扫描中；完成后三类问题论文自动分流，不永久删除PDF"
         self.store.update_audit_job(
             audit_id,
             status="running",
@@ -426,7 +438,7 @@ class LibraryAuditRunner:
                         if counts["completed"] % AUDIT_PROGRESS_EVERY == 0:
                             self.store.update_audit_job(audit_id, **counts)
                 self.store.update_audit_job(audit_id, **counts)
-            completion_message = "PDF 完整扫描完成；正在按审核结果自动分流，只移动、不永久删除 PDF"
+            completion_message = f"{scan_scope} PDF 完整扫描完成；正在按审核结果自动分流，只移动、不永久删除 PDF"
             if strategy == "metadata_first":
                 completion_message = (
                     f"元数据优先扫描完成：Excel 快速判定 {counts['metadata_fast']}，"
@@ -614,11 +626,37 @@ class LibraryAuditRunner:
             if audit_method != "pdf_ocr":
                 audit_method = "pdf_fulltext"
 
+        # The client-confirmed identity-insufficient rows are word-specific.
+        # Read the same available evidence used for identity/relevance so a
+        # marked 保留 word can enter the formal library without a second manual
+        # review.  A proved mismatch still takes priority below.
+        identity_keep_terms = confirmed_keep_terms(
+            knowledge_base,
+            " ".join((title, abstract, keywords, str(pdf_record.get("_pdf_text") or ""))),
+            "identity_unverified",
+        )
+        client_direct_keep = list(relevance.get("confirmed_keep_terms") or []) or identity_keep_terms
+
         if identity["status"] == "mismatch":
             audit_status = "identity_mismatch"
+        elif identity["status"] == "unverified" and client_direct_keep:
+            retained = ", ".join(client_direct_keep[:6])
+            relevance = {
+                **relevance,
+                "status": "accepted",
+                "score": max(float(relevance.get("score") or 0.0), 0.7),
+                "reason": (
+                    f"甲方确认词语保留，身份依据不足仍直接通过并保留在正式论文库：{retained}；"
+                    f"原判定：{relevance['reason']}"
+                ),
+                "confirmed_keep_to_library": True,
+                "confirmed_keep_terms": client_direct_keep,
+            }
+            audit_status = "passed"
         elif identity["status"] == "unverified":
             # Weak title extraction, reference DOI hits and missing DOI text
-            # are not safe reasons to move a downloaded PDF.
+            # are not safe reasons to move a downloaded PDF unless a precise
+            # 4.0 client-confirmed keep word matched above.
             audit_status = "identity_unverified"
         elif fulltext_result.get("fulltext_quality") == "ocr_required":
             audit_status = "ocr_required"
@@ -708,6 +746,10 @@ class QuarantineManager:
             except ValueError:
                 continue
         raise ValueError("PDF 路径不在已登记的下载目录中")
+
+    def contains_registered_pdf_path(self, path: Path) -> bool:
+        candidate = Path(path).resolve()
+        return any(candidate == root or root in candidate.parents for root in self.pdf_roots)
 
     def quarantine(
         self,
@@ -799,12 +841,46 @@ class QuarantineManager:
             "paper_job_id": paper_job_id,
         }
 
+    def restore_after_reaudit(self, audit_item_id: int, reviewer: str = "") -> Dict:
+        """Return an issue-folder PDF to its original library path after it passes re-audit."""
+        item = self.store.get_audit_item(audit_item_id)
+        if not item or item.get("audit_status") != "passed":
+            raise ValueError("只有重新审核通过的论文才能自动恢复")
+        source = Path(item["pdf_path"]).resolve()
+        if not self.contains_registered_pdf_path(source):
+            raise ValueError("PDF 不在已登记的复核或隔离目录中")
+        chain = self.store.issue_restore_chain(source)
+        target = Path(chain["original_path"]).resolve()
+        if not chain["records"]:
+            raise ValueError("未找到可恢复的历史分流记录")
+        self._require_pdf_child(target)
+        if not source.is_file():
+            raise ValueError("待恢复 PDF 不存在")
+        if target.exists():
+            raise ValueError("原下载目录已存在同名文件，停止自动恢复")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(target))
+        try:
+            self.store.finish_reaudit_restore(audit_item_id, chain["records"], target, reviewer)
+        except Exception:
+            shutil.move(str(target), str(source))
+            raise
+        return {"restored_path": str(target), "paper_job_id": self.store.paper_job_id_for_audit_item(audit_item_id)}
+
     def contains_stored_path(self, path: Path) -> bool:
         candidate = Path(path).resolve()
         return any(
             candidate == root or root in candidate.parents
             for root in (self.quarantine_root, self.identity_mismatch_root)
         )
+
+    def contains_quarantine_path(self, path: Path) -> bool:
+        candidate = Path(path).resolve()
+        return candidate == self.quarantine_root or self.quarantine_root in candidate.parents
+
+    def contains_identity_mismatch_path(self, path: Path) -> bool:
+        candidate = Path(path).resolve()
+        return candidate == self.identity_mismatch_root or self.identity_mismatch_root in candidate.parents
 
 
 class CheckManager:
@@ -827,6 +903,10 @@ class CheckManager:
             except ValueError:
                 continue
         raise ValueError("PDF 路径不在已登记的下载目录中")
+
+    def contains_check_path(self, path: Path) -> bool:
+        candidate = Path(path).resolve()
+        return candidate == self.check_root or self.check_root in candidate.parents
 
     def move_to_check(self, audit_item_id: int, reviewer: str = "") -> Dict:
         item = self.store.get_audit_item(audit_item_id)

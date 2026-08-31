@@ -246,6 +246,10 @@ class PaperStore:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_metadata_items_job_status ON metadata_items(job_id, status)")
+            # Problem-directory exports join metadata by paper item.  Without this
+            # index, a large historical metadata table is rescanned for every
+            # batch and the UI appears to stall at the matching stage.
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_metadata_items_item ON metadata_items(item_id)")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS audit_jobs (
@@ -382,6 +386,50 @@ class PaperStore:
                 )
                 """
             )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_quarantine_records_path ON quarantine_records(quarantine_path)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_check_records_path ON check_records(check_path)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_quarantine_records_audit_item ON quarantine_records(audit_item_id, id DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_check_records_audit_item ON check_records(audit_item_id)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS problem_metadata_exports (
+                    id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    stage TEXT NOT NULL DEFAULT 'queued',
+                    total INTEGER NOT NULL DEFAULT 0,
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    matched INTEGER NOT NULL DEFAULT 0,
+                    unmatched INTEGER NOT NULL DEFAULT 0,
+                    failed INTEGER NOT NULL DEFAULT 0,
+                    message TEXT,
+                    created_at REAL NOT NULL,
+                    started_at REAL,
+                    finished_at REAL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS problem_metadata_export_groups (
+                    export_id TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    total INTEGER NOT NULL DEFAULT 0,
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    matched INTEGER NOT NULL DEFAULT 0,
+                    unmatched INTEGER NOT NULL DEFAULT 0,
+                    failed INTEGER NOT NULL DEFAULT 0,
+                    output_path TEXT,
+                    output_size INTEGER NOT NULL DEFAULT 0,
+                    message TEXT,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (export_id, category),
+                    FOREIGN KEY(export_id) REFERENCES problem_metadata_exports(id)
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_problem_metadata_exports_status ON problem_metadata_exports(status, updated_at DESC)")
 
     def create_job(
         self,
@@ -1391,6 +1439,246 @@ class PaperStore:
             )
 
         self._run_write(operation)
+
+    # Problem-directory metadata exports deliberately use their own task
+    # tables.  They read the audit/database evidence but never alter PDF or
+    # audit records, so the long-running export cannot interfere with a
+    # download or quality-audit task.
+    def create_problem_metadata_export(self, export_id: str, categories: Iterable[str]) -> None:
+        now = time.time()
+        categories = list(dict.fromkeys(str(category) for category in categories))
+
+        def operation(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO problem_metadata_exports
+                    (id, status, stage, created_at, updated_at)
+                VALUES (?, 'queued', 'queued', ?, ?)
+                """,
+                (export_id, now, now),
+            )
+            conn.executemany(
+                """
+                INSERT INTO problem_metadata_export_groups
+                    (export_id, category, status, updated_at)
+                VALUES (?, ?, 'queued', ?)
+                """,
+                [(export_id, category, now) for category in categories],
+            )
+
+        self._run_write(operation)
+
+    def active_problem_metadata_export(self) -> Optional[Dict]:
+        return self._run_read(
+            lambda conn: (
+                dict(row)
+                if (row := conn.execute(
+                    """
+                    SELECT * FROM problem_metadata_exports
+                    WHERE status IN ('queued', 'running')
+                    ORDER BY created_at DESC LIMIT 1
+                    """
+                ).fetchone())
+                else None
+            )
+        )
+
+    def _problem_metadata_export_payload(self, conn: sqlite3.Connection, export_id: str) -> Optional[Dict]:
+        row = conn.execute("SELECT * FROM problem_metadata_exports WHERE id = ?", (export_id,)).fetchone()
+        if not row:
+            return None
+        payload = dict(row)
+        groups = conn.execute(
+            """
+            SELECT * FROM problem_metadata_export_groups
+            WHERE export_id = ?
+            ORDER BY CASE category
+                WHEN 'check' THEN 1 WHEN 'quarantine' THEN 2 WHEN 'identity_mismatch' THEN 3 ELSE 99 END
+            """,
+            (export_id,),
+        ).fetchall()
+        payload["groups"] = [dict(group) for group in groups]
+        return payload
+
+    def get_problem_metadata_export(self, export_id: str) -> Optional[Dict]:
+        return self._run_read(lambda conn: self._problem_metadata_export_payload(conn, export_id))
+
+    def latest_problem_metadata_export(self) -> Optional[Dict]:
+        def operation(conn: sqlite3.Connection) -> Optional[Dict]:
+            row = conn.execute(
+                "SELECT id FROM problem_metadata_exports ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+            return self._problem_metadata_export_payload(conn, row["id"]) if row else None
+
+        return self._run_read(operation)
+
+    def update_problem_metadata_export(self, export_id: str, **values) -> None:
+        allowed = {
+            "status", "stage", "total", "completed", "matched", "unmatched", "failed",
+            "message", "started_at", "finished_at",
+        }
+        updates = [(key, value) for key, value in values.items() if key in allowed]
+        if not updates:
+            return
+        assignments = ", ".join(f"{key} = ?" for key, _ in updates)
+        params = [value for _, value in updates] + [time.time(), export_id]
+        self._run_write(
+            lambda conn: conn.execute(
+                f"UPDATE problem_metadata_exports SET {assignments}, updated_at = ? WHERE id = ?", params
+            )
+        )
+
+    def update_problem_metadata_export_group(self, export_id: str, category: str, **values) -> None:
+        allowed = {
+            "status", "total", "completed", "matched", "unmatched", "failed",
+            "output_path", "output_size", "message",
+        }
+        updates = [(key, value) for key, value in values.items() if key in allowed]
+        if not updates:
+            return
+        assignments = ", ".join(f"{key} = ?" for key, _ in updates)
+        params = [value for _, value in updates] + [time.time(), export_id, category]
+        self._run_write(
+            lambda conn: conn.execute(
+                f"""
+                UPDATE problem_metadata_export_groups
+                SET {assignments}, updated_at = ?
+                WHERE export_id = ? AND category = ?
+                """,
+                params,
+            )
+        )
+
+    def recover_problem_metadata_exports(self) -> List[str]:
+        """Return unfinished exports after safely moving active work back to the queue."""
+        now = time.time()
+
+        def operation(conn: sqlite3.Connection) -> List[str]:
+            conn.execute(
+                """
+                UPDATE problem_metadata_exports
+                SET status = 'queued', stage = 'queued',
+                    message = '服务重启后等待恢复', updated_at = ?
+                WHERE status = 'running'
+                """,
+                (now,),
+            )
+            rows = conn.execute(
+                """
+                SELECT id FROM problem_metadata_exports
+                WHERE status = 'queued' ORDER BY created_at ASC
+                """
+            ).fetchall()
+            return [str(row["id"]) for row in rows]
+
+        return self._run_write(operation)
+
+    def problem_metadata_source_index(self, paths: Iterable[Path | str]) -> Dict[str, Dict]:
+        """Return evidence only for PDFs that are currently in the three issue folders.
+
+        A full historical audit database can be several GB.  Querying every
+        audit row before showing any UI progress made exports appear stuck.
+        This method uses the current PDF paths in small, indexed batches.
+        """
+        path_values = list(dict.fromkeys(str(Path(path).resolve()) for path in paths))
+        if not path_values:
+            return {}
+
+        def operation(conn: sqlite3.Connection) -> Dict[str, Dict]:
+            index: Dict[str, Dict] = {}
+            records: Dict[int, Dict] = {}
+
+            def register(row: sqlite3.Row | Dict) -> Dict:
+                incoming = dict(row)
+                audit_id = int(incoming["id"])
+                record = records.setdefault(audit_id, incoming)
+                if record is not incoming:
+                    for key, value in incoming.items():
+                        if value is not None and (not record.get(key)):
+                            record[key] = value
+                return record
+
+            def add_paths(record: Dict) -> None:
+                for raw_path in (
+                    record.get("pdf_path"), record.get("quarantine_path"),
+                    record.get("check_path"), record.get("quarantine_original_path"),
+                    record.get("check_original_path"),
+                ):
+                    if raw_path:
+                        index.setdefault(str(Path(str(raw_path)).resolve()).lower(), record)
+
+            for offset in range(0, len(path_values), 800):
+                chunk = path_values[offset:offset + 800]
+                placeholders = ", ".join("?" for _ in chunk)
+                lookups = (
+                    "SELECT a.* FROM audit_items AS a "
+                    f"WHERE a.pdf_path IN ({placeholders}) ORDER BY a.updated_at DESC, a.id DESC",
+                    "SELECT a.*, c.original_path AS check_original_path, c.check_path AS check_path "
+                    "FROM check_records AS c JOIN audit_items AS a ON a.id = c.audit_item_id "
+                    f"WHERE c.check_path IN ({placeholders}) ORDER BY a.updated_at DESC, a.id DESC",
+                    "SELECT a.*, q.original_path AS quarantine_original_path, q.quarantine_path, "
+                    "q.reason AS quarantine_reason FROM quarantine_records AS q "
+                    "JOIN audit_items AS a ON a.id = q.audit_item_id "
+                    f"WHERE q.quarantine_path IN ({placeholders}) ORDER BY a.updated_at DESC, a.id DESC",
+                )
+                for sql in lookups:
+                    for row in conn.execute(sql, chunk).fetchall():
+                        add_paths(register(row))
+
+            audit_ids = list(records)
+            for offset in range(0, len(audit_ids), 800):
+                chunk = audit_ids[offset:offset + 800]
+                placeholders = ", ".join("?" for _ in chunk)
+                for row in conn.execute(
+                    "SELECT audit_item_id, original_path, quarantine_path, reason "
+                    "FROM quarantine_records WHERE audit_item_id IN (" + placeholders + ") "
+                    "ORDER BY id DESC",
+                    chunk,
+                ).fetchall():
+                    record = records[int(row["audit_item_id"])]
+                    if not record.get("quarantine_path"):
+                        record["quarantine_path"] = row["quarantine_path"]
+                        record["quarantine_original_path"] = row["original_path"]
+                        record["quarantine_reason"] = row["reason"]
+                for row in conn.execute(
+                    "SELECT audit_item_id, original_path, check_path FROM check_records "
+                    "WHERE audit_item_id IN (" + placeholders + ") ORDER BY id DESC",
+                    chunk,
+                ).fetchall():
+                    record = records[int(row["audit_item_id"])]
+                    if not record.get("check_path"):
+                        record["check_path"] = row["check_path"]
+                        record["check_original_path"] = row["original_path"]
+
+            paper_ids = list({int(record["paper_item_id"]) for record in records.values() if record.get("paper_item_id")})
+            papers: Dict[int, Dict] = {}
+            payloads: Dict[int, str] = {}
+            for offset in range(0, len(paper_ids), 800):
+                chunk = paper_ids[offset:offset + 800]
+                placeholders = ", ".join("?" for _ in chunk)
+                papers.update({int(row["id"]): dict(row) for row in conn.execute(
+                    "SELECT * FROM paper_items WHERE id IN (" + placeholders + ")", chunk
+                ).fetchall()})
+                for row in conn.execute(
+                    "SELECT item_id, payload_json FROM metadata_items WHERE item_id IN (" + placeholders + ") "
+                    "ORDER BY updated_at DESC",
+                    chunk,
+                ).fetchall():
+                    payloads.setdefault(int(row["item_id"]), row["payload_json"])
+            for record in records.values():
+                paper = papers.get(int(record["paper_item_id"])) if record.get("paper_item_id") else None
+                if paper:
+                    record.update({
+                        "paper_doi": paper.get("doi"), "source_title": paper.get("source_title"),
+                        "source_abstract": paper.get("source_abstract"), "source_keywords": paper.get("source_keywords"),
+                        "source_authors": paper.get("source_authors"), "source_year": paper.get("source_year"),
+                        "download_source": paper.get("download_source"), "paper_job_id": paper.get("job_id"),
+                        "metadata_payload": payloads.get(int(record["paper_item_id"])),
+                    })
+                add_paths(record)
+            return index
+
+        return self._run_read(operation)
 
     def start_phase(self, job_id: str, phase_key: str, label: str, total: int) -> int:
         now = time.time()
@@ -2480,6 +2768,89 @@ class PaperStore:
             return int(cursor.lastrowid)
 
         return self._run_write(operation)
+
+    def issue_restore_chain(self, current_path: Path) -> Dict:
+        """Resolve an active check/quarantine path back to its formal origin."""
+        def operation(conn):
+            path = str(Path(current_path).resolve())
+            records = []
+            seen = set()
+            for _ in range(12):
+                path_key = path.lower()
+                if path_key in seen:
+                    break
+                seen.add(path_key)
+                quarantine = conn.execute(
+                    """
+                    SELECT id, original_path FROM quarantine_records
+                    WHERE status = 'quarantined' AND LOWER(quarantine_path) = ?
+                    ORDER BY updated_at DESC, id DESC LIMIT 1
+                    """,
+                    (path_key,),
+                ).fetchone()
+                if quarantine:
+                    records.append(("quarantine", int(quarantine["id"])))
+                    path = str(quarantine["original_path"])
+                    continue
+                check = conn.execute(
+                    """
+                    SELECT id, original_path FROM check_records
+                    WHERE status = 'checking' AND LOWER(check_path) = ?
+                    ORDER BY updated_at DESC, id DESC LIMIT 1
+                    """,
+                    (path_key,),
+                ).fetchone()
+                if check:
+                    records.append(("check", int(check["id"])))
+                    path = str(check["original_path"])
+                    continue
+                break
+            return {"original_path": path, "records": records}
+        return self._run_read(operation)
+
+    def finish_reaudit_restore(self, audit_item_id: int, records, restored_path: Path, reviewer: str) -> None:
+        """Record a safe automatic return from a historical issue folder."""
+        now = time.time()
+
+        def operation(conn):
+            for record_type, record_id in records:
+                if record_type == "quarantine":
+                    conn.execute(
+                        """
+                        UPDATE quarantine_records
+                        SET status = 'restored', restored_by = ?, restored_at = ?, updated_at = ?
+                        WHERE id = ? AND status = 'quarantined'
+                        """,
+                        (reviewer, now, now, record_id),
+                    )
+                elif record_type == "check":
+                    conn.execute(
+                        "UPDATE check_records SET status = 'restored', updated_at = ? WHERE id = ? AND status = 'checking'",
+                        (now, record_id),
+                    )
+            audit_item = conn.execute("SELECT paper_item_id FROM audit_items WHERE id = ?", (audit_item_id,)).fetchone()
+            conn.execute(
+                "UPDATE audit_items SET pdf_path = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ?",
+                (str(restored_path), reviewer, now, now, audit_item_id),
+            )
+            if audit_item and audit_item["paper_item_id"]:
+                conn.execute(
+                    """
+                    UPDATE paper_items
+                    SET status = 'success', previous_status = NULL, pdf_path = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (str(restored_path), now, audit_item["paper_item_id"]),
+                )
+            conn.execute(
+                """
+                INSERT INTO review_events (scope, target_id, old_status, new_status, reviewer, note, created_at)
+                VALUES ('audit', ?, 'issue_folder', 'passed', ?, '全库重新审核通过，自动恢复至原下载目录', ?)
+                """,
+                (str(audit_item_id), reviewer, now),
+            )
+
+        self._run_write(operation)
 
     def list_check_records(self) -> List[Dict]:
         return self._run_read(
